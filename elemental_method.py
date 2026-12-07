@@ -21,7 +21,7 @@ def filter_Speeds(ipc_raw, jpc_raw, CXi_raw, CYi_raw, dl_raw, maxSpeed, slowspee
     return ipc, jpc, CXi, CYi, dl
 
 
-def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir, save_dir, fps, gsd, spacing=5, plot=False, plot_every=50):
+def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir, save_dir, plot_dir, fps, gsd, spacing=5, plot=False, plot_every=50):
 
     #loop through each data chunk and compute the velocities of each element in a detected whitecap
     n_chunks = len(sorted(glob.glob(os.path.join(filtered_contours_dir, '*.pkl')), key=utils.numerical_sort)) #number of chunks to process
@@ -120,7 +120,7 @@ def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir,
                 ax2.set_aspect('equal')
 
                 plt.tight_layout()
-                plt.savefig(f'/mnt/d/Wave_Breaking/figs/cx_cy/{n}_cx_and_cy_{f}.png')
+                plt.savefig(os.path.join(plot_dir, f'{n}_cx_and_cy_{f}.png'))
                 # plt.show()
                 plt.close('all')
 
@@ -143,6 +143,18 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
     dc = speed_bins #speed bin size for lambda computation
     c_bins = np.arange(0, 30 + dc, dc) #speed bins
 
+    #initialize speed statistics for printing
+    height = np.inf #height of the image in meters
+    width = np.inf #width of the image in meters
+    ROI_area = np.inf #area of the image in meters squared
+    max_speed = -np.inf #maximum speed of an element in m/s (magnitude)
+    min_speed = np.inf #minimum speed of an element in m/s (magnitude)
+    num_frames = 0 #number of frames that are processed
+    M2 = 0.0 #sum of squares of differences from the current mean for computing variance
+    mean_speed = 0.0 # mean speed of elements in m/s (magnitude)
+    n_elements = 0 #number of elemental speed vectors
+    speed_counts = np.zeros(len(c_bins) - 1, dtype=np.int64) # counts of the number of elements in each speed bin - used for running median
+
     total_area = 0.0 #total cumulative area over all chunks
     Lambda = np.zeros(len(c_bins) - 1)  # set up empty array for the lambda distribution for each chunk
     for n in tqdm(range(len(n_chunks)), colour='yellow'):
@@ -159,16 +171,22 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
 
         #pull the rectified imagery for the matching chunk
         images, meta = utils.load_chunk(rectified_images_dir, n)
-        # extent = (meta['x_grid_min'], meta['x_grid_max'], meta['y_grid_min'], meta['y_grid_max']) #extents of the rectified image in meters world coordinates
 
         #get mask for buffer zone around the rectified image
         valid_mask = utils.get_mask(images[0])
         valid_image = np.where(valid_mask > 0, True, False)
-        valid_pixels = np.sum(valid_image)
+        valid_pixels = np.sum(valid_image)  #This area will be smaller than the original area due to eroding the edges to mask them out
 
         n_frames = meta['core_frame_count']
-        A_tot_chunk = valid_pixels * (gsd ** 2) * n_frames  # Atot is the cumulative area over all frames
+        if n == 0: #only compute these statistics once since they are the same for all chunks
+            ROI_area = valid_pixels * (gsd ** 2)  # area of the region of interest in meters squared
+            extent = (meta['x_grid_min'], meta['x_grid_max'], meta['y_grid_min'], meta['y_grid_max'])  # extents of the rectified image in meters world coordinates
+            width = np.sqrt((extent[1] - extent[0]) ** 2)  # width of the image in meters
+            height = np.sqrt((extent[3] - extent[2]) ** 2)  # height of the image in meters
+
+        A_tot_chunk = valid_pixels * (gsd ** 2) * n_frames  # Atot is the cumulative area over all frames - correct when rectifying to a uniform spatial grid. Local jacobian is needed for nonuniform.
         total_area += A_tot_chunk #append the area from the chunk to the total area over all chunks
+        num_frames += n_frames  # append the number of frames from the chunk to the total number of frames over all chunks
 
         amp = 5  # amplitude factor for quiver plot
         for f in range(len(CXi_list)):  # loop through frames - not using n_frames variable because not all frames have valid contours left on them
@@ -207,9 +225,32 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
             # The outward vector direction depends on the winding direction for contour retrieval. CW winding: nxp > 0, CCW winding: nxp < 0
             # find the projection that is less than zero == outward vector
             outward = nxp > 0
-            CXo = CXi[outward]
-            CYo = CYi[outward]
-            co = np.sqrt(CXo ** 2 + CYo ** 2)
+            CXo = CXi[outward] # x component of the outward velocity vectors
+            CYo = CYi[outward] # y component of the outward velocity vectors
+            co = np.sqrt(CXo ** 2 + CYo ** 2) # compute the magnitude of the outward velocity vectors
+
+            #use Welford's algorithm to compute speed statistics without storing the dataset
+            if len(co) > 0:
+
+                #statistics for the current frame
+                n_batch = len(co) # number of outward vectors in the current frame
+                mean_batch = np.mean(co) # mean of the current batch
+                M2_batch = np.sum((co - mean_batch) ** 2) # sum of squares of differences from the current batch mean
+
+                #combine with the running statistics
+                delta = mean_batch - mean_speed # difference between the current batch mean and the running mean
+                n_new = n_batch + n_elements # new total number of elements
+
+                M2 += M2_batch + delta ** 2 * n_elements * n_batch / n_new # update the running sum of squares of differences from the mean
+                mean_speed += delta * n_batch / n_new # update the running mean
+                speed_counts += np.histogram(co, bins=c_bins)[0] # update the histogram counts for the speed bins - running median
+
+                n_elements = n_new # update the total number of elements
+
+                #update maximum and minimum speeds
+                max_speed = max(max_speed, np.max(co))
+                min_speed = min(min_speed, np.min(co))
+
 
             dl_out = dl[outward]
 
@@ -242,6 +283,27 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
                 # plt.show()
                 plt.close('all')
 
+    # Calculate sample standard deviation
+    std_speed = np.sqrt(M2 / (n_elements - 1)) if n_elements > 1 else np.nan
+
+    # Calculate approximate median from the accumulated histogram
+    if n_elements > 0 and speed_counts.sum() > 0:
+
+        cumulative_counts = np.cumsum(speed_counts)
+
+        median_idx = np.searchsorted(cumulative_counts, n_elements / 2)
+
+        count_before = cumulative_counts[median_idx - 1] if median_idx > 0 else 0
+        count_in_bin = speed_counts[median_idx]
+
+        median_speed = c_bins[median_idx] + (
+                (n_elements / 2 - count_before) / count_in_bin
+        ) * dc
+
+    else:
+        median_speed = np.nan
+
+
     Lambda /= (total_area * dc)
 
     c = 0.5 * (c_bins[:-1] + c_bins[1:])
@@ -251,12 +313,10 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
     g = 9.81
     fifth_moment = c ** 5 * Lambda * dc
     epsilon = b * rho * (1 / g) * np.sum(fifth_moment)
-    print(f'Estimated Energy dissipation rate: {epsilon:.4e} W/m^2')
 
     # c**-6 reference line
-    idx = 30  # pick a reasonable point away from noise
-    c_ref = c[idx]
-    Lambda_ref = Lambda[idx]
+    c_ref = 2.0 #change where the line is anchored horizontally
+    Lambda_ref = 1e-3 #Lambda[idx]
     Lambda_c6 = Lambda_ref * (c / c_ref) ** (-6)
 
     # plot lambda distribution - for the entire image and time period
@@ -276,14 +336,38 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
     ax1.set_xlabel('Breaking Wave Speed (m/s)')
     ax1.set_ylabel(r'c$^5$ * $\Lambda(c)$ * dc (m$^4$ s$^{-5}$)')
     ax1.set_title('Fifth Moment of the \u039B(c) Distribution')
-    ax1.text(0.05, 0.95, s=f'ε: {epsilon:.4e} W/m²')
     ax1.set_ylim(1e-8, 1e0)
     ax1.grid(axis='y')
+
+    fig.suptitle(f'Breaking Wave Statistics for {config.drone_video_date_string}, ε: {epsilon:.4e} W/m²', fontsize=16)
     plt.savefig(os.path.join(lambda_save_dir, 'elemental_Lambda(c).png'), dpi=300, bbox_inches='tight')
     plt.show()
     plt.close('all')
 
     # print(np.trapz(Lambda, c))  #should be around equal for and c bin size
+
+    #---TERMINAL OUTPUTS---
+    print('-' * 50)
+    print('---PROCESSING SUMMARY---')
+    print('.' * 50)
+    print(f'Video Date: {config.drone_video_date_string}')
+    print(f'Total Frames Processed: {num_frames}')
+    print(f'Approximate Image Height: {height:.2f} m')
+    print(f'Approximate Image Width: {width:.2f} m')
+    print(f'Approximate Single Frame Analysis Area: {ROI_area:.2f} m²')
+    print(f'Approximate Cumulative Area Across Frames: {total_area:.2f} m²')
+    print('-' * 50)
+    print('---BREAKING WAVE STATISTICS---')
+    print('.' * 50)
+    print(f'Total Breaking Wave Elements: {n_elements}')
+    print(f'Max speed: {max_speed:.4f} m/s')
+    print(f'Min speed: {min_speed:.4f} m/s')
+    print(f'Mean speed: {mean_speed:.4f} m/s')
+    print(f'Median speed: {median_speed:.4f} m/s')
+    print(f'Std Of Elemental Speeds : {std_speed:.4f} m/s')
+    print('.' * 50)
+    print(f'Estimated Energy dissipation rate: {epsilon:.4e} W/m²')
+    print('-' * 50)
 
     return Lambda
 
@@ -297,25 +381,37 @@ if __name__ == "__main__":
 
     config = Config() #load configuration parameters
 
-    rectified_images_dir = '/mnt/d/Wave_Breaking/rectified_images'
+    rectified_images_dir = config.rectified_images_directory / f'{config.drone_video_date_string}' #directory for rectified imagery
 
-    filtered_contours_dir = '/mnt/d/Wave_Breaking/filtered_contours'     #directory for filtered contour chunks
+    filtered_contours_dir = config.filtered_contour_directory / f'{config.drone_video_date_string}'     #directory for filtered contour chunks, #TODO: use the unfiltered contours here
 
-    optical_flow_dir = '/mnt/d/Wave_Breaking/optical_flow'  #directory for optical flow outputs
+    optical_flow_dir = config.optical_flow_directory / f'{config.drone_video_date_string}'  #directory for optical flow outputs
 
-    peak_period = 3.88 #seconds pulled from the awac datatable for the corresponding day of the data collection
+    #USER INPUT - MAXIMUM PHYSICALLY POSSIBLE SPEED OF A WAVE
+    peak_period = 2.32 #seconds pulled from the awac datatable for the corresponding day of the data collection
     phase_speed = 9.81 * peak_period / (2 * np.pi) # phase speed in m/s based on the deep water dispersion relation
 
-    whitecap_save_dir = '/mnt/d/Wave_Breaking/20171791057_whitecap_flow'
-    # whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir, whitecap_save_dir, config.fps, config.gsd, config.spacing, plot=True, plot_every=25)
+    '''WHITE CAP VELOCITY COMPUTATION'''
+    whitecap_save_dir = config.whitecap_flow_directory / f'{config.drone_video_date_string}'
+    os.makedirs(whitecap_save_dir, exist_ok=True)
+    # whitecap_plot_dir = config.figure_directory / f'cx_cy/{config.drone_video_date_string}'
+    # os.makedirs(whitecap_plot_dir, exist_ok=True)
+    # whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir, whitecap_save_dir, whitecap_plot_dir, config.fps, config.gsd, config.spacing, plot=True, plot_every=25)
 
-    lambda_save_dir = '/mnt/d/Wave_Breaking/figs/quiver_all'
-    compute_Lambda(whitecap_save_dir, rectified_images_dir, lambda_save_dir, config.gsd, phase_speed, speed_bins=config.speed_bin_width, plot=True, plot_every=1)
+    '''LAMBDA DISTRIBUTION'''
+    lambda_save_dir = config.figure_directory / f'quiver/{config.drone_video_date_string}'
+    os.makedirs(lambda_save_dir, exist_ok=True)
+    compute_Lambda(whitecap_save_dir, rectified_images_dir, lambda_save_dir, config.gsd, phase_speed, speed_bins=config.speed_bin_width, plot=False, plot_every=1)
+    #its ok to not get every single contour in the calculation - if we say that any contour under 10 pixels is too small, that is ok - just need to be consistent and clear about our assumptions
 
 
 #TODO: rewrite and add comments to the image processing.py and all other important scripts.
 
-#TODO: still some false positives on the edge of the screen here.
+
+#TODO: add an output of the max breaking speed, min breaking speed, median breaking speed and standard deviation of breaking speed, also print the length, width, and area of the ROI
+
+#TODO: compute a energy dissipation rate per unit crest length for thoroughness
+
 
 
 

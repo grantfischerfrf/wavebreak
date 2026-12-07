@@ -5,6 +5,7 @@ import os
 from tqdm import tqdm
 import utils
 import matplotlib.pyplot as plt
+from config import Config
 
 def opticalFlow(images, output_dir, chunk_idx=None, spacing=1, paths=True, plot=False, plot_every=100, plot_dir=None):
 
@@ -100,14 +101,17 @@ def visualize_opticalFlow(u, v, image, frame_idx, chunk_idx, plot_dir):
 
 if __name__ == "__main__":
 
+    config = Config() #load configuration parameters
 
-    rectified_data_dir = '/mnt/d/Wave_Breaking/rectified_images'  # directory of saved rectified images
-    rectified_chunk_paths = sorted(glob.glob(os.path.join(rectified_data_dir, '*.dat')), key=utils.numerical_sort)
+    rectified_data_dir = config.rectified_images_directory / f'{config.drone_video_date_string}'   # directory of saved rectified images
 
-    save_dir = '/mnt/d/Wave_Breaking/optical_flow' #directory to save the optical flow outputs
+    rectified_chunk_paths = sorted(glob.glob(os.path.join(str(rectified_data_dir), '*.dat')), key=utils.numerical_sort)
+
+    save_dir = config.optical_flow_directory / f'{config.drone_video_date_string}' #directory to save the optical flow outputs
     os.makedirs(save_dir, exist_ok=True) #ensure saving directory exists
 
-    output_plot_dir = '/mnt/d/Wave_Breaking/figs/optical_flow'
+    output_plot_dir = config.figure_directory / f'optical_flow/{config.drone_video_date_string}'
+    os.makedirs(output_plot_dir, exist_ok=True)
 
     spacing = 5 #spacing between frames for optical flow - must be consistent with the buffer/overlap used in the image processing script
 

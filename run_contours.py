@@ -38,19 +38,19 @@ def run_speed_thresh(contour_dir, optical_flow_dir, save_dir, plot_dir, config, 
 
     # # determine speed threshold - x * np.std(hist) - outliers above 96% of the data will be removed
     c = 0.5 * (c_bins[:-1] + c_bins[1:]) #define the bin centers
-    hist_mean = np.sum(final_hist * c) / total_count #weighted mean from the histogram count
-    hist_variance = np.sum(final_hist * (c - hist_mean) ** 2) / total_count #variance of histogram
+    hist_median = np.sum(final_hist * c) / total_count #weighted median from the histogram count
+    hist_variance = np.sum(final_hist * (c - hist_median) ** 2) / total_count #variance of histogram
     hist_std = np.sqrt(hist_variance) #standard deviation of histogram
-    speed_threshold = hist_mean + 3 * hist_std #define the speed threshold
+    speed_threshold = hist_median + 3 * hist_std #define the speed threshold
     #
     # threshold_idx = utils.triangle_threshold_1d(final_hist)
     # speed_threshold = c[threshold_idx]
-    np.save(os.path.join(save_dir, '3std_mean_speed_threshold.npy'), speed_threshold)
+    np.save(os.path.join(save_dir, '3std_median_speed_threshold.npy'), speed_threshold)
 
     # plot final histogram
     fig, axes = plt.subplots(1, 1, figsize=(12, 8))
-    axes.set_title('Distribution of Contour mean Speeds - All Frames')
-    axes.set_xlabel('Mean Contour Speed (m/s)')
+    axes.set_title('Distribution of Contour Median Speeds - All Frames')
+    axes.set_xlabel('Median Contour Speed (m/s)')
     axes.set_ylabel('Count')
     axes.stairs(final_hist, c_bins)  #axes.stairs plots precomputed histograms
     axes.axvline(speed_threshold, linestyle='--', color='red', label=f'Speed Threshold: {speed_threshold:.3f} (m/s)')
@@ -58,24 +58,25 @@ def run_speed_thresh(contour_dir, optical_flow_dir, save_dir, plot_dir, config, 
     axes.legend()
 
     plt.tight_layout()
-    plt.savefig(os.path.join(plot_dir, '3std_mean_speed_thresh_histogram.png'))
-    plt.show()
+    plt.savefig(os.path.join(plot_dir, '3std_median_speed_thresh_histogram.png'))
+    # plt.show()
     plt.close('all')
 
     return speed_threshold
 
-
-#TODO: may need to do this pixel by pixel
 
 
 if __name__ == "__main__":
 
     config = Config()  #load configuration parameters
 
-    '''unfiltered contours'''
-    # rectified_data_dir = '/mnt/d/Wave_Breaking/rectified_images'  # directory of saved rectified images
-    # save_dir = '/mnt/d/Wave_Breaking/unfiltered_contours'  # directory to save contours in
+    # '''UNFILTERED CONTOURS'''
+    # rectified_data_dir = config.rectified_images_directory / f'{config.drone_video_date_string}' # directory of saved rectified images
+    # save_dir = config.unfiltered_contour_directory / f'{config.drone_video_date_string}'  # directory to save contours in
     # os.makedirs(save_dir, exist_ok=True)    # check if save directory exists - create the directory if it doesn't exist
+    #
+    # unfilt_plot_dir = config.figure_directory / f'unfiltered_contours/{config.drone_video_date_string}'  #directory for sanity plots
+    # os.makedirs(unfilt_plot_dir, exist_ok=True)
     #
     # # count how many chunks exist — used only to know how many indices to dispatch
     # n_chunks = len(glob.glob(os.path.join(rectified_data_dir, '*.dat')))
@@ -84,10 +85,10 @@ if __name__ == "__main__":
     #     generate_contours_parallel,
     #     data_dir=rectified_data_dir,
     #     save_dir=save_dir,
-    #     sanity_plot_dir='/mnt/d/Wave_Breaking/figs/unfiltered_contours',
+    #     plot_dir=unfilt_plot_dir,
     #     VARIANCE_THRESH=200,
     #     GRADIENT_THRESH=0.5,
-    #     plot_every=25,
+    #     plot_every=15,
     # )
     #
     # with Pool(processes=2) as pool:
@@ -97,25 +98,27 @@ if __name__ == "__main__":
     #             total=n_chunks, colour='yellow', desc='Generating Contours'
     #         )
     #     )
-
-    # '''speed_thresh'''
-    # contour_dir = '/mnt/d/Wave_Breaking/unfiltered_contours'
-    # optical_flow_dir = '/mnt/d/Wave_Breaking/optical_flow'
-    # save_dir = '/mnt/d/Wave_Breaking/thresholds'
-    # plot_dir = '/mnt/d/Wave_Breaking/figs'
+    #
+    # '''SPEED_THRESHOLD'''
+    # contour_dir = config.unfiltered_contour_directory / f'{config.drone_video_date_string}'
+    # optical_flow_dir = config.optical_flow_directory / f'{config.drone_video_date_string}'
+    # save_dir = config.root / f'thresholds/{config.drone_video_date_string}'
+    # os.makedirs(save_dir, exist_ok=True)
+    # plot_dir = config.figure_directory
     # run_speed_thresh(contour_dir, optical_flow_dir, save_dir, plot_dir, config, n_cores=6) #determine speed threshold between real waves and sun glint / bad tracking
 
-    '''filtered contours'''
-    unfiltered_contours_dir = '/mnt/d/Wave_Breaking/unfiltered_contours'
-    filtered_contours_save_dir = '/mnt/d/Wave_Breaking/filtered_contours'
-    optical_flow_dir = '/mnt/d/Wave_Breaking/optical_flow'
-    plot_dir = '/mnt/d/Wave_Breaking/figs/filtered_contours'  # directory to save plots of filtered contours
-    rectified_data_dir = '/mnt/d/Wave_Breaking/rectified_images'
+    '''FILTERED CONTOURS'''
+    unfiltered_contours_dir = config.unfiltered_contour_directory / f'{config.drone_video_date_string}'
+    filtered_contours_save_dir = config.filtered_contour_directory / f'{config.drone_video_date_string}'
+    optical_flow_dir = config.optical_flow_directory / f'{config.drone_video_date_string}'
+    filt_plot_dir = config.figure_directory / f'filtered_contours/{config.drone_video_date_string}'  # directory to save plots of filtered contours
+    rectified_data_dir = config.rectified_images_directory / f'{config.drone_video_date_string}'
 
     os.makedirs(filtered_contours_save_dir, exist_ok=True)
+    os.makedirs(filt_plot_dir, exist_ok=True)
 
     #speed threshold
-    speed_thresh = np.load('/mnt/d/Wave_Breaking/thresholds/3std_median_speed_threshold.npy')
+    speed_thresh = np.load(str(config.root / f'thresholds/{config.drone_video_date_string}/3std_median_speed_threshold.npy'))
 
     n_chunks = len(glob.glob(os.path.join(unfiltered_contours_dir, '*.pkl'))) #number of chunks to process
 
@@ -129,9 +132,9 @@ if __name__ == "__main__":
         speed_thresh=speed_thresh,
         variance_thresh=0.2,
         plot=True,
-        plot_interval=25,
+        plot_interval=1,
         rectified_data_dir=rectified_data_dir,
-        plot_dir=plot_dir,
+        plot_dir=filt_plot_dir,
         config=config
     )
 

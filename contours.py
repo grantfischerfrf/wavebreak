@@ -8,16 +8,31 @@ import pickle
 from collections import deque
 import cv2
 from skimage.filters import threshold_triangle
+from config import Config
 
 import utils
 
 
 def threshold_image(image, mask, VARIANCE_THRESH=200, GRADIENT_THRESH=0.5):
-    valid_vals = image[mask > 0]  # grab the valid pixel values inside the image - toss the rectified padding for the otsu calculation
-    thresh_val, _ = cv2.threshold(valid_vals, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)  # apply otsu thresholding to get a threshold value
+
+    #TODO: consider a soft score instead of hard cuts here, basically each filter has a score, combine into a weighted score, and threshold that
+
+    valid_vals = image[mask > 0]  # grab the valid pixel values inside the image - toss the rectified padding for the otsu calculation - uint8 (0-255) type image
+
+    #image histogram - the shape of this tells you weather to use ostu or triangle. If there is no clear split between classes, use triangle, otsu will fail
+    # plt.hist(valid_vals, bins=64)
+    # plt.show()
+
+    # thresh_val, _ = cv2.threshold(valid_vals, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)  # apply otsu thresholding to get a threshold value
+    thresh_val, _ = cv2.threshold(valid_vals, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_TRIANGLE)
     _, binary = cv2.threshold(image, thresh_val, 255, cv2.THRESH_BINARY)  # apply to full 2D image
+
+    # sanity check to see the binary mask produced by the thresholding, If computational time is very long, thresholding likely failed - produces striping
     # plt.imshow(binary, cmap='gray')
     # plt.show()
+
+    #eliminate detections outside the eroded valid footprint
+    binary = cv2.bitwise_and(binary, mask)
 
     # define kernels
     ellipse = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
@@ -55,7 +70,7 @@ def threshold_image(image, mask, VARIANCE_THRESH=200, GRADIENT_THRESH=0.5):
     keep = np.zeros_like(binary)
     for label_id in range(1, num_labels):  # loop through all labels/blobs
         blob_area = stats[label_id, cv2.CC_STAT_AREA]  #returns the individual blobs total pixel count
-        if blob_area < 50: #TODO: 50 looked really good for area threshold
+        if blob_area < 10: #TODO: 50 looked really good for area threshold
             continue
         blob_mask = labels == label_id  # isolates a single blob, pixels become true where that blob is and false everywhere else
         edge_pixels_in_blob = np.count_nonzero(grad_bin_bool & blob_mask) #finds the overlap between the blobs pixels and pixels with a strong gradient and counts them
@@ -288,10 +303,10 @@ def speed_thresh_parallel(chunk_index, contour_dir, optical_flow_dir, save_dir, 
             median_speed = np.median(cMag_contour)  #median speed over a contour in m/s
             mean_speed = np.mean(cMag_contour)  #mean speed over a contour in m/s
 
-            if mean_speed < 1:  #if the median speed is below a certain threshold - dump it because it will have little impact on the overall energy dissipation rate
+            if median_speed < 1:  #if the median speed is below a certain threshold - dump it because it will have little impact on the overall energy dissipation rate
                 continue
 
-            bin_idx = np.searchsorted(c_bins, mean_speed, side='right') - 1  #finds the bin containing the contours statistical speed.
+            bin_idx = np.searchsorted(c_bins, median_speed, side='right') - 1  #finds the bin containing the contours statistical speed.
 
             # Count the contour if its speed is within the bin range
             if 0 <= bin_idx < len(speed_hist):
@@ -518,7 +533,7 @@ def filter_contours_parallel(chunk_index, unfiltered_contours_dir, optical_flow_
         frame_filtered_contours = [] #empty list to accumulate the filtered contours
         count = 0 #count for number of rejected contours
         total_contours = len(contour_list[frame_idx])
-        for contour in contour_list[frame_idx]:   #loop through each contour in the frame
+        for contour in contour_list[frame_idx]:   #loop through each contour in the frame #TODO: see if this can be vectorized to speed this up.
 
             if contour is None or len(contour) < 5: #if the contour doesn't exist of has less than 5 points
                 count += 1
@@ -596,20 +611,32 @@ def filter_contours_parallel(chunk_index, unfiltered_contours_dir, optical_flow_
 
 if __name__ == "__main__":
 
-    rectified_data_dir = '/mnt/d/Wave_Breaking/rectified_images' #directory of saved rectified images
+    config = Config() #load configuration parameters
 
-    save_dir = '/mnt/d/Wave_Breaking/unfiltered_contours' #directory to save contours in
+    rectified_data_dir = config.rectified_images_directory / f'{config.drone_video_date_string}' #directory of saved rectified images
+
+    '''UNFILTERED CONTOURS'''
+    save_dir = config.unfiltered_contour_directory / f'{config.drone_video_date_string}'  #directory to save unfiltered contours in
+    os.makedirs(save_dir, exist_ok=True)
 
     #some waves are so small that the turbulence (high variance) cannot be resolved by the camera. They get reclassified as non breaking and tossed.
-    # generate_contours(rectified_data_dir, save_dir, sanity_plot_dir='/mnt/d/Wave_Breaking/figs/unfiltered_contours', VARIANCE_THRESH=200, GRADIENT_THRESH=0.5, plot_every=25)
+    unfilt_plot_dir = config.figure_directory / f'unfiltered_contours/{config.drone_video_date_string}'
+    os.makedirs(unfilt_plot_dir, exist_ok=True)
+    generate_contours(rectified_data_dir, save_dir, sanity_plot_dir=unfilt_plot_dir, VARIANCE_THRESH=200, GRADIENT_THRESH=0.5, plot_every=25)
 
-    unfiltered_contours_dir = '/mnt/d/Wave_Breaking/unfiltered_contours'
-    filtered_contours_save_dir = '/mnt/d/Wave_Breaking/filtered_contours'
-    optical_flow_dir = '/mnt/d/Wave_Breaking/optical_flow'
+    '''FILTERED CONTOURS'''
+    unfiltered_contours_dir = config.unfiltered_contour_directory / f'{config.drone_video_date_string}' #unfiltered contour data directory
 
-    plot_dir = '/mnt/d/Wave_Breaking/figs/filtered_contours' #directory to save plots of filtered contours
+    filtered_contours_save_dir = config.filtered_contour_directory / f'{config.drone_video_date_string}' #filtered contour save path
+    os.makedirs(filtered_contours_save_dir, exist_ok=True)
 
-    filter_contours(unfiltered_contours_dir, optical_flow_dir, filtered_contours_save_dir, variance_thresh=0.2, plot=True, plot_interval=1, rectified_data_dir=rectified_data_dir, plot_dir=plot_dir)
+    optical_flow_dir = config.optical_flow_directory / f'{config.drone_video_date_string}' #optical flow data directory
+    os.makedirs(optical_flow_dir, exist_ok=True)
+
+    filt_plot_dir = config.figure_directory / f'filtered_contours/{config.drone_video_date_string}' #directory to save plots of filtered contours
+    os.makedirs(filt_plot_dir, exist_ok=True)
+
+    filter_contours(unfiltered_contours_dir, optical_flow_dir, filtered_contours_save_dir, variance_thresh=0.2, plot=True, plot_interval=1, rectified_data_dir=rectified_data_dir, plot_dir=filt_plot_dir)
 
 
 

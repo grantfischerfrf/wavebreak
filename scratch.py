@@ -3,6 +3,7 @@ import cv2
 import matplotlib.pyplot as plt
 import glob
 import re
+import os
 from scipy.stats import pearsonr
 from tqdm import tqdm
 from scipy.ndimage import uniform_filter1d
@@ -10,6 +11,11 @@ import scipy
 import mat73
 import utils
 from scipy.spatial.distance import cdist
+from config import Config
+import scipy
+import xarray as xr
+
+config = Config()
 
 
 def numerical_sort(string):
@@ -171,6 +177,7 @@ def get_mask(frame, erode_px=15):
 # image = (image * 255).astype(np.uint8)
 # nextimage = np.load('./drone/processed/1057subset_images.npy', mmap_mode='r')[:282][-1]
 # nextimage = (nextimage * 255).astype(np.uint8)
+
 
 """CURRENT PROCESSING"""
 # hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)  # convert to HSV to isolate brightness
@@ -444,14 +451,66 @@ def get_mask(frame, erode_px=15):
 
 
 '''WAVE CONTOUR PREDICTION - GIF CREATION'''
-plot_dir = '/mnt/d/Wave_Breaking/figs/gifs'
-temp_dir = '/mnt/d/Wave_Breaking/figs/quiver_all'
-name = 'quiver_allSpeeds'
-utils.create_gif(plot_dir, temp_dir, name, fps=30, mp4=True)
+# plot_dir = '/mnt/d/Wave_Breaking/figs/gifs/20171791102'
+# os.makedirs(plot_dir, exist_ok=True)
+# temp_dir = '/mnt/d/Wave_Breaking/figs/quiver/20171791102'
+# name = '20171791102_quiver_0.8_gif'
+# utils.create_gif(plot_dir, temp_dir, name, fps=30, mp4=True)
+
+
+'''CREATING DRONE METADATA FILE'''
+# data_path = './20171791102_avg.mat'  #This should be a file path with str, ex: 20171791102_avg.mat, from Alex's zenodo repository. Holds the drone metadata and averaged images.
+# import mat73
+# import cv2
+# data = mat73.loadmat(data_path)
+#
+#OTHER FILES, paper_FOV.mat files also carry 30 second clips of the drone video used for copter currents.
+# a = data['IMG_SEQ']['IMG'][:, :, 0]
+# plt.imshow(a, cmap='Grays_r')
+# plt.show()
+# plt.close('all')
+#
+# metadata = {}
+# #loop through the key, value, unit in the metadata
+# for key, val, unit in data['MetaData']:
+#
+#     metadata[key] = {'Value':val, 'Unit':unit}
+#
+# np.save('/mnt/d/Wave_Breaking/drone_products/20171791102_metadata', metadata)
+
+# img = data['mov'][:, :, :, 0]
+#
+# # Normalize across the entire array to preserve relative color balance
+# img_min = img.min()
+# img_max = img.max()
+# img_norm = (img - img_min) / (img_max - img_min)
+#
+# fig, ax = plt.subplots()
+# ax.imshow(img_norm)
+# plt.show()
+# plt.close('all')
+#
+# drone = np.load(config.drone_product_directory / f'{config.drone_video_date_string}_metadata.npy', allow_pickle=True).item()  # load the drone video metadata
+# dx = drone['dx']['Value'].item() #ground sampling distance as a float
+# heading = drone['Heading']['Value'].item()
+# z = drone['Altitude']['Value'].item()
+# x = drone['Longitude']['Value'].item()
+# y = drone['Latitude']['Value'].item()
+# print(dx)
 
 
 
 
 
+
+#TODO: define a high a low bound of calibration so we can report the energy dissipation as a range
+
+#TODO: determine breaking rate at each pixel so that you get a heat map, like in the leclair paper
+
+#TODO: determine drone motion from gps imu or some other method
+
+
+
+#TODO: add a failsafe, so the clipping of the edges of rectified imagery, does not interfere is someone chooses not to use rectified imagery, or there is no black edges from rectification
 
 

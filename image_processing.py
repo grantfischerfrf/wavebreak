@@ -8,6 +8,7 @@ import scipy
 from pyproj import Transformer
 import matplotlib.pyplot as plt
 import json
+from config import Config
 
 import utils
 
@@ -102,19 +103,18 @@ def load_calibration(drone_intrinsics_path, drone_extrinsics_path):
     intrinsics = np.array([[nx, ny, ccx, ccy, fcx, fcy, k1, k2, k3, p1, p2]])
 
     '''EXTRINSICS'''  #create 1x6 extrinsics array x,y,z,a,t,s
-    ext_metadata = np.load(drone_extrinsics_path)
-    azimuth = float(ext_metadata[4][1]) * (np.pi / 180)  #drone heading - equivalent to azimuth - convert to radians
+    ext_metadata = np.load(drone_extrinsics_path, allow_pickle=True).item()
+    azimuth = ext_metadata['Heading']['Value'].item() * (np.pi / 180)  #drone heading - equivalent to azimuth - convert to radians
     tilt = 0 * (np.pi / 180) #drone tile, nadir view, fixed value - assumed so in Alex's paper
     swing = 0 * (np.pi / 180) #drone swing, fixed value - assumed so in Alex's paper
-    z = float(ext_metadata[1][1]) #altitude in meters - This is assumed absolute altitude above the ground as recorded by the DJI drone in the flight logs. Should be relative to MSL.
-    x = float(ext_metadata[3][1]) #longitude in decimal degrees
-    y = float(ext_metadata[2][1]) #latitude in decimal degrees
+    z = ext_metadata['Altitude']['Value'].item() #altitude in meters - This is assumed absolute altitude above the ground as recorded by the DJI drone in the flight logs. Should be relative to MSL.
+    x = ext_metadata['Longitude']['Value'].item() #longitude in decimal degrees
+    y = ext_metadata['Latitude']['Value'].item() #latitude in decimal degrees
 
     # pull ground sampling distance for grid
-    dx = float(ext_metadata[-2][1]) # dx and dy are the same value
-    gsd = dx
+    gsd = ext_metadata['dx']['Value'].item()  # ground sampling distance as a float, dx and dy are the same value
 
-    # convert x, y, z from wgs84 to UTM 18N for connecticut river - long island sound
+    # convert x, y, z from wgs84 to UTM 18N for connecticut river - long island sound  #TODO: this will need to be more general for other locations, need to pull epsg from somewhere
     transformer = Transformer.from_crs("epsg:4326", "epsg:32618", always_xy=True)
     easting, northing = transformer.transform(x, y)
 
@@ -328,31 +328,38 @@ def process_chunk(image_paths, save_dir, DU, DV, x_grid, y_grid, gsd, overlap,
 
 if __name__ == "__main__":
 
-    '''Process Video'''
-    video_path = os.path.join(os.getcwd(), "drone", "20171791057.MOV")
-    save_path = '/mnt/d/Wave_Breaking/20171791057_raw_images'
+    config = Config() #load configuration parameters
 
-    # processVideo(video_path, save_path)
+    '''Process Video'''
+    video_path = config.drone_product_directory / f'{config.drone_video_date_string}.MOV'
+    save_path = config.raw_image_directory / config.drone_video_date_string
+    os.makedirs(save_path, exist_ok=True) #create save directory if it does not exist
+
+    # processVideo(str(video_path), str(save_path))
 
     '''Image Processing'''
-    all_frames = sorted(glob.glob(os.path.join(save_path, '*.png')), key=utils.numerical_sort)
+    all_frames = sorted(glob.glob(str(config.raw_image_directory / config.drone_video_date_string / '*.png')), key=utils.numerical_sort)
     N_frames = len(all_frames) #number of total frames
 
-    save_dir = '/mnt/d/Wave_Breaking/rectified_images'
+    save_dir = config.rectified_images_directory / f'{config.drone_video_date_string}'
     os.makedirs(save_dir, exist_ok=True) #save directory for the rectified images
 
     '''Rectification calibration and grid setup'''
-    drone_intrinsics_path = './drone/DJI_3840x2160.mat'
-    drone_extrinsics_path = './drone/1057metadata.npy'
+    drone_intrinsics_path = config.drone_product_directory / 'DJI_3840x2160.mat'
+    drone_extrinsics_path = config.drone_product_directory / f'{config.drone_video_date_string}_metadata.npy'
 
     #load the camera intrinsics, extrinsics, and ground sampling distance used for image rectification
-    intrinsics, extrinsics, gsd = load_calibration(drone_intrinsics_path, drone_extrinsics_path)
+    intrinsics, extrinsics, gsd = load_calibration(str(drone_intrinsics_path), str(drone_extrinsics_path))
 
     sample_img = cv2.imread(all_frames[0]) #read sample image to get the original image shape
+    # plt.imshow(sample_img) #SANITY CHECK
+    # plt.show()
+    # plt.close('all')
+
     img_h, img_w = sample_img.shape[:2]
     # NOTE: if you're clipping to y_min:y_max before rectifying, use the
     # clipped height here instead, since DU/DV must match the clipped frame size
-    y_min, y_max = 700, 1500
+    y_min, y_max = 300, 1750  #USER INPUT - clip frame so there is no extra space around the area of interest. 20171791057 (700, 1500)
     x_min, x_max = 0, img_w
     clipped_h, clipped_w = y_max - y_min, x_max - x_min #define the height and width of the clipped image
 
@@ -362,8 +369,8 @@ if __name__ == "__main__":
     )
 
     '''Process Images in Chunks'''
-    chunk_size = 500  #number of frames to put in each chunk - The amount of RAM in the computer determines how large these chunks are able to be. More RAM can do larger chunks
-    overlap = 5 #overlap between chunks to help keep optical flow simple
+    chunk_size = 500  #number of frames to put in each chunk - The amount of RAM in the computer determines how large these chunks can be. More RAM = larger chunks
+    overlap = 5 #overlap between chunks to account for optical flow spacing between frames - larger spacing helps dull noise for optical flow with small dt
 
     chunks = build_chunks(all_frames, chunk_size, overlap)
 

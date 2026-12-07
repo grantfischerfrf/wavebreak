@@ -118,9 +118,9 @@ def get_mask(frame, erode_px=15):
     # invert: padding pixels (255) become 0 (invalid), everything else becomes 255 (valid image content)
 
     # shrink inward to exclude the blurred rectification edge zone
-    # if erode_px > 0:
-    #     erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_px * 2 + 1, erode_px * 2 + 1))
-    #     valid_mask = cv2.erode(valid_mask, erode_kernel)
+    if erode_px > 0:
+        erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_px * 2 + 1, erode_px * 2 + 1))
+        valid_mask = cv2.erode(valid_mask, erode_kernel)
         # build a circular structuring element sized so erosion pulls the mask boundary
         # inward by erode_px pixels on each side
 
@@ -455,9 +455,9 @@ def create_gif(plot_dir, temp_dir, name, image_files_prefix=None, fps=2, mp4=Fal
 
         # Collect and sort image files
         if image_files_prefix is not None:
-            images = sorted(glob.glob(os.path.join(temp_dir, image_files_prefix + '*')), key=numerical_sort)
+            images = sorted(glob.glob(os.path.join(temp_dir, image_files_prefix + '*.png')), key=numerical_sort)
         else:
-            images = sorted(glob.glob(os.path.join(temp_dir, '*')), key=numerical_sort)
+            images = sorted(glob.glob(os.path.join(temp_dir, '*.png')), key=numerical_sort)
 
         imgs = [Image.open(img_file) for img_file in images]
 
@@ -481,10 +481,9 @@ def create_gif(plot_dir, temp_dir, name, image_files_prefix=None, fps=2, mp4=Fal
 
         # Collect and sort image files
         if image_files_prefix is not None:
-            images = sorted(glob.glob(os.path.join(temp_dir, image_files_prefix + '*')), key=numerical_sort)
+            images = sorted(glob.glob(os.path.join(temp_dir, image_files_prefix + '*.png')), key=numerical_sort)
         else:
-            images = sorted(glob.glob(os.path.join(temp_dir, '*')), key=numerical_sort)
-
+            images = sorted(glob.glob(os.path.join(temp_dir, '*.png')), key=numerical_sort)
 
         if len(images) == 0:
             raise ValueError("No images found to create MP4")  #check if images exist

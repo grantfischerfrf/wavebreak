@@ -114,7 +114,7 @@ class WaveTracker:
                  gate_floor=3.0, w_area=0.5, w_iou=1.0, flow_gate=2.0, half_window=5):
         """
         :parameter
-            min_age:         matched frames a track needs before it counts toward Lambda (gaps allowed)
+            min_age:         min matched frames a track needs before it counts toward Lambda (gaps allowed)
             max_misses:      consecutive frames a track may coast without a detection before it is dropped
             max_area_change: allowed fractional area change per frame (0.5 -> ratio in [1/1.5, 1.5])
             q_acc:           process noise: how much a wave's velocity can change per frame (px/frame^2)
@@ -124,8 +124,8 @@ class WaveTracker:
             w_area, w_iou:   weights of the soft area and IoU terms in the assignment cost
             flow_gate:       ignore a flow velocity that differs from the filter's velocity by more than
                             this many px/frame (once the track has a few hits)
-            half_window:     speed at frame f = centroid displacement between f-h and f+h divided by the time
-                            between them (h = half_window frames). Bigger h = smoother speed, less time resolution
+            half_window:     speed at frame f = centroid displacement between f-h and f+h frames divided by the time
+                            between them (h = half_window frames). Bigger h = smoother speed, less time resolution.
         """
         self.fps, self.gsd, self.image_shape, self.spacing = fps, gsd, image_shape, spacing
         self.max_speed = 1.5 * phase_speed  # m/s, physical cap on accepted speed samples
@@ -147,7 +147,7 @@ class WaveTracker:
             cont = np.asarray(cont, dtype=np.float32).reshape(-1, 2)  #for a selected contour get rid of the dummy dimension (N_points, 1, 2) -> (N_points, 2)
             if len(cont) < 5:  #if the number of points is less than 5 skip it
                 continue
-            if cv2.contourArea(cont) < 50:  #if the area of the contour is less than 50 skip it. small ellipses are unreliable for crest length calculations, TODO: change me??
+            if cv2.contourArea(cont) < 10:  #if the area of the contour is less than 50 skip it. small ellipses are unreliable for crest length calculations, TODO: change me - originally 50??
                 continue
             # hull = cv2.convexHull(cont)
             # if len(hull) < 8 or cv2.contourArea(hull) < 1e-3:
@@ -345,7 +345,7 @@ def plot_tracks(image, detections, frame_idx, chunk, min_age, save_path):
     ax.imshow(image, cmap='gray')
 
     for ellipse, age, speed, tid in detections:
-        if speed is not None and speed >= 1.0:
+        if speed is not None and speed >= 0.0:  #FIXME: change max_speed to plot here
             (cx, cy), (MA, ma), angle = ellipse
             color = plt.get_cmap('tab20')(tid % 20)  # colour = track id, so continuity is visible
             mature = age >= min_age
@@ -530,7 +530,7 @@ def compute_lambda(rectified_images_dir, filtered_contours_dir, optical_flow_dir
                                 half_window=tracker_kwargs.get('half_window', 5))
 
     # c**-6 reference line
-    idx = 15
+    idx = 10
     Lambda_c6 = Lambda[idx] * (c / c[idx]) ** (-6)
 
     fig = plt.figure(figsize=(12, 8))
@@ -551,6 +551,8 @@ def compute_lambda(rectified_images_dir, filtered_contours_dir, optical_flow_dir
     ax1.set_title('Fifth Moment of the \u039B(c) Distribution')
     ax1.set_ylim(1e-8, 1e0)
     ax1.grid(axis='y')
+
+    fig.suptitle(f'Breaking Wave Statistics for {config.drone_video_date_string}, ε: {epsilon:.4e} W/m²', fontsize=16)
     plt.savefig(os.path.join(lambda_save_dir, 'ellipse_Lambda(c).png'), dpi=300, bbox_inches='tight')
     plt.show()
     plt.close('all')
@@ -562,11 +564,14 @@ if __name__ == "__main__":
     config = Config() #initialize configuration parameters
 
     #paths for directories and saving
-    rectified_images_dir = '/mnt/d/Wave_Breaking/rectified_images'
-    filtered_contours_dir = '/mnt/d/Wave_Breaking/filtered_contours'
-    optical_flow_dir = '/mnt/d/Wave_Breaking/optical_flow'
-    lambda_save_dir = '/mnt/d/Wave_Breaking/figs'
-    plot_dir = '/mnt/d/Wave_Breaking/figs/ellipse'
+    rectified_images_dir = config.rectified_images_directory / f'{config.drone_video_date_string}' #directory for rectified imagery
+    filtered_contours_dir = config.filtered_contour_directory / f'{config.drone_video_date_string}'     #directory for filtered contour chunks
+    optical_flow_dir = config.optical_flow_directory / f'{config.drone_video_date_string}'  #directory for optical flow outputs
+    lambda_save_dir = config.figure_directory / f'ellipse_all/{config.drone_video_date_string}'
+    plot_dir = config.figure_directory / f'ellipse_all/{config.drone_video_date_string}'
+
+    os.makedirs(lambda_save_dir, exist_ok=True) #ensure save folder exist
+    os.makedirs(plot_dir, exist_ok=True)
 
     peak_period = 3.88  # s, from the AWAC table for the collection day
     phase_speed = 9.81 * peak_period / (2 * np.pi)  # deep-water dispersion relation
@@ -575,6 +580,6 @@ if __name__ == "__main__":
                             lambda_save_dir, config, phase_speed,
                             speed_bins=config.speed_bin_width,
                             use_flow=True, #False = position only kalman filter
-                            tracker_kwargs=dict(min_age=10, max_misses=6, max_area_change=2.0, gate_floor=6,
+                            tracker_kwargs=dict(min_age=5, max_misses=3, max_area_change=2.0, gate_floor=6,
                                                 q_acc=0.15, r_pos=2.0, r_vel=0.5, half_window=5),
                             plot=True, plot_every=1, plot_dir=plot_dir)
