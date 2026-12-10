@@ -77,6 +77,7 @@ def get_mean_background(images):
     Sbar = np.mean(S, axis=(0, 1))  # average over x and y dimensions
 
     #TODO: may want to change this so that a mean background is iteratively updated as each chunk is processed. then pass one mean background into the process chunk function for all chunks
+    #TODO: additionall a spatially varying (or pixel wise) mean background correction could be needed, if lighting is variable across the image.
 
     return S, Sbar
 

@@ -215,7 +215,6 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
                 dXipc = np.append(dXipc, tmpx)
 
             # print('Finding the outward vectors')
-
             # normal outward vector to the contours
             nCX = -1 * (dYjpc)  # if the tangent vector is obtained by the differencing, then rotating it 90 degrees will give you the outward pointing vector
             nCY = dXipc  # this is the 2D perpendicular projection to normal
@@ -227,7 +226,16 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
             outward = nxp > 0
             CXo = CXi[outward] # x component of the outward velocity vectors
             CYo = CYi[outward] # y component of the outward velocity vectors
-            co = np.sqrt(CXo ** 2 + CYo ** 2) # compute the magnitude of the outward velocity vectors
+            co = np.sqrt(CXo ** 2 + CYo ** 2) # compute the magnitude of the outward velocity vectors - USE IF FULL 2D TRANSLATIONAL VELOCITY IS DESIRED
+
+            #compute the unit normal vector
+            nC = np.hypot(nCX, nCY) # compute the magnitude of the normal vector
+            nCX_unit = nCX / nC  # compute the unit normal vector in the x direction
+            nCY_unit = nCY / nC # compute the unit normal vector in the y direction
+
+            #compute the dot product of the outward velocity vectors with the unit normal vector
+            # co = CXo * nCX_unit[outward] + CYo * nCY_unit[outward] # compute the dot product of the outward velocity vectors with the unit normal vector
+            #Kleiss and Melville 2011, argues that elemental method with velocities orthogonal to the breaking crest creates the most accurate determination of Lambda(c)
 
             #use Welford's algorithm to compute speed statistics without storing the dataset
             if len(co) > 0:
@@ -291,17 +299,26 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
 
         cumulative_counts = np.cumsum(speed_counts)
 
-        median_idx = np.searchsorted(cumulative_counts, n_elements / 2)
+        def histogram_percentile(percentile):
+            target = percentile * n_elements
 
-        count_before = cumulative_counts[median_idx - 1] if median_idx > 0 else 0
-        count_in_bin = speed_counts[median_idx]
+            bin_idx = np.searchsorted(cumulative_counts, target)
 
-        median_speed = c_bins[median_idx] + (
-                (n_elements / 2 - count_before) / count_in_bin
-        ) * dc
+            count_before = cumulative_counts[bin_idx - 1] if bin_idx > 0 else 0
+            count_in_bin = speed_counts[bin_idx]
+
+            return c_bins[bin_idx] + (
+                    (target - count_before) / count_in_bin
+            ) * dc
+
+        lower_quartile = histogram_percentile(0.25)
+        median_speed = histogram_percentile(0.50)
+        upper_quartile = histogram_percentile(0.75)
 
     else:
+        lower_quartile = np.nan
         median_speed = np.nan
+        upper_quartile = np.nan
 
 
     Lambda /= (total_area * dc)
@@ -363,18 +380,15 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
     print(f'Max speed: {max_speed:.4f} m/s')
     print(f'Min speed: {min_speed:.4f} m/s')
     print(f'Mean speed: {mean_speed:.4f} m/s')
+    print(f'Lower Quartile speed: {lower_quartile:.4f} m/s')
     print(f'Median speed: {median_speed:.4f} m/s')
+    print(f'Upper Quartile speed: {upper_quartile:.4f} m/s')
     print(f'Std Of Elemental Speeds : {std_speed:.4f} m/s')
     print('.' * 50)
     print(f'Estimated Energy dissipation rate: {epsilon:.4e} W/m²')
     print('-' * 50)
 
     return Lambda
-
-
-
-
-
 
 
 if __name__ == "__main__":
@@ -407,10 +421,13 @@ if __name__ == "__main__":
 
 #TODO: rewrite and add comments to the image processing.py and all other important scripts.
 
-
-#TODO: add an output of the max breaking speed, min breaking speed, median breaking speed and standard deviation of breaking speed, also print the length, width, and area of the ROI
-
 #TODO: compute a energy dissipation rate per unit crest length for thoroughness
+
+#TODO: create a timex image of the entire video. Compute a breaking rate map based on leclair 2026. Also compute an energy dissipation heat map
+
+#TODO: akawaase 2025 excludes contours with less than 6 points, we are currently doing 5 and a minimum area of 10 pixels
+
+#TODO: address the sensitivity of the result to the definition of breaking speed. And the descrepancy between kleiss and melville 2011, and akawaase 2025.
 
 
 

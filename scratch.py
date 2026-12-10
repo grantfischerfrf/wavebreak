@@ -459,7 +459,7 @@ def get_mask(frame, erode_px=15):
 
 
 '''CREATING DRONE METADATA FILE'''
-# data_path = './20171791102_avg.mat'  #This should be a file path with str, ex: 20171791102_avg.mat, from Alex's zenodo repository. Holds the drone metadata and averaged images.
+# data_path = './paper_FOV.mat'  #This should be a file path with str, ex: 20171791102_avg.mat, from Alex's zenodo repository. Holds the drone metadata and averaged images.
 # import mat73
 # import cv2
 # data = mat73.loadmat(data_path)
@@ -500,6 +500,9 @@ def get_mask(frame, erode_px=15):
 
 
 
+'''DJI DATA CHECK'''
+# path = config.drone_product_directory / 'DJI_3840x2160.mat'
+# drone_metadata = scipy.io.loadmat(path)
 
 
 

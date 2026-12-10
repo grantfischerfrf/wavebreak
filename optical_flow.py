@@ -43,7 +43,7 @@ def opticalFlow(images, output_dir, chunk_idx=None, spacing=1, paths=True, plot=
             frame1 = frame1.astype(np.uint8)
             frame2 = frame2.astype(np.uint8)
 
-        flow = cv2.calcOpticalFlowFarneback(
+        flow = cv2.calcOpticalFlowFarneback(   #TODO: test the tuning parameters for this - may want a smaller window for the smaller features
             frame1, frame2,
             flow=None,
             pyr_scale=0.5,

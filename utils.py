@@ -7,8 +7,11 @@ from tqdm import tqdm
 import json
 import pickle
 from PIL import Image
+import matplotlib.pyplot as plt
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 from scipy.interpolate import RegularGridInterpolator as reg_interp
+from config import Config
 
 
 def numerical_sort(string):
@@ -417,7 +420,7 @@ def getPixels(image, Ud, Vd, s, method='nearest'):
             rgi = reg_interp(
                 (np.arange(0, image.shape[0]), np.arange(0, image.shape[1])),
                 image[:, :, i],
-                method=method,  #TODO: this can smear pixel intensities and make it hard to do image processing for breaking waves
+                method=method,  #TODO: this can potentially smear pixel intensities and make it hard to do image processing for breaking waves
                 bounds_error=False,
                 fill_value=np.nan,
             )
@@ -513,9 +516,335 @@ def create_gif(plot_dir, temp_dir, name, image_files_prefix=None, fps=2, mp4=Fal
         print(f"MP4 saved to {mp4_path}")
 
 
+def time_exposure(image_directory, save_directory, avg_time=20, config=None):
+
+    '''
+    Compute a time averaged mean over a series of frames
+    avg_time: time in seconds to average the frames over
+    '''
+
+    #load images
+    n_chunks = len(glob.glob(os.path.join(image_directory, '*.dat')))
+
+    accumulator = None #accumulator to save total pixel values
+    frames_to_average = int(avg_time * config.fps) #number of frames to average over
+    count = 0 # count for number of frames
+
+    for ch_idx in tqdm(range(n_chunks), colour='green', desc='Chunk'):
+
+        chunk, meta = load_chunk(image_directory, ch_idx)
+
+        if accumulator is None:
+            chunk_shape = np.shape(chunk[0, :, :]) #eliminate the frame axis. shape (w, h)
+            accumulator = np.zeros(chunk_shape, dtype=np.float64) #shape (w, h)
+
+        for frame_idx in tqdm(range(chunk.shape[0] - config.spacing), colour='blue', desc='Frame', leave=False):
+            accumulator += chunk[frame_idx, ...] #sum over the frame axis. shape (w, h)
+            count += 1 #add the number of frames to the total count
+
+            if count >= frames_to_average:
+
+                time_avg_image = accumulator / count  # compute the time averaged image
+
+                valid_mask = time_avg_image > 0
+
+                background_mean = np.mean(time_avg_image[valid_mask])  # mean of valid pixels
+
+                time_avg_anomaly = np.zeros_like(time_avg_image)  # initialize the anomaly image
+
+                time_avg_anomaly[valid_mask] = (time_avg_image[valid_mask] - background_mean)  # compute the anomaly by subtracting the background mean from valid pixels
+
+                # save the time averaged image
+                save_path = os.path.join(save_directory, f'{config.drone_video_date_string}_time_avg_image.png')
+
+                fig, axes = plt.subplots(figsize=(8, 8))
+                im = axes.imshow(time_avg_image, cmap='coolwarm', vmin=119, vmax=120.3)
+                axes.set_title(f'Time Averaged Image ({count} frames)')
+                plt.colorbar(im, ax=axes)
+                plt.tight_layout()
+                plt.savefig(save_path)
+                plt.show()
+                plt.close('all')
+
+                count = 0 #TODO add other edits of the number of frames left, etc... add an if statement is there is less than enough frames left, do it then move to the next chunk
+
+                break
+
+
+def time_standard_deviation_image(image_directory, save_directory, config):
+
+    '''Compute a standard deviation image over a series of frame
+    - the spread of each pixels intensity across frames, background intensity drops out
+    moving edges, flickering features like breaking waves stand out
+    '''
+
+    #load images
+    n_chunks = len(glob.glob(os.path.join(image_directory, '*.dat')))
+
+    accumulator = None #accumulator to save total pixel values
+    count = 0 # count for number of frames
+    extent = None #real world extents of the images
+
+    for ch_idx in tqdm(range(n_chunks), colour='green', desc='Chunk'):
+
+        chunk, meta = load_chunk(image_directory, ch_idx)
+
+        if accumulator is None:
+            chunk_shape = np.shape(chunk[0, :, :]) #eliminate the frame axis. shape (w, h)
+            accumulator = np.zeros(chunk_shape, dtype=np.float64) #shape (w, h)
+            extent = (meta['x_grid_min'], meta['x_grid_max'], meta['y_grid_min'], meta['y_grid_max']) # get the real world extents of the images, assuming this should not change over chunks
+
+        accumulator += np.sum(chunk, axis=0) #sum over the frame axis. shape (w, h)
+        count += chunk.shape[0] - config.spacing #add the number of frames to the total count
+
+    #compute the standard deviation at each pixel
+    time_avg_image = accumulator / count  # compute the time averaged image
+
+    diff_squared = np.zeros_like(accumulator) #initialize an array to hold the sum of squared differences
+
+    for ch_idx in tqdm(range(n_chunks), colour='green', desc='Std Dev'):  #loop through each chunk
+
+        chunk, meta = load_chunk(image_directory, ch_idx) #load the chunk
+
+        for frame_idx in range(chunk.shape[0] - config.spacing):  #frame wise loop - saves RAM to go per frame instead of trying to process all data at once
+            diff = chunk[frame_idx].astype(np.float64) - time_avg_image #compute the difference between the frame and the time averaged image (mean)
+            diff_squared += diff ** 2  # accumulate the squared differences
+
+    # Population standard deviation
+    time_std_image = np.sqrt(diff_squared / count) #compute the standard deviation
+
+    # Save standard deviation image
+    save_path = os.path.join(
+        save_directory,
+        f'{config.drone_video_date_string}_time_stdev_image.png'
+    )
+
+    fig, axes = plt.subplots(figsize=(8, 8))
+    im = axes.imshow(time_std_image, cmap='gray', extent=extent)
+    axes.set_title(f'Time STDEV Image ({count} frames)')
+    axes.set_xlabel('Easting UTM 18N (m)')
+    axes.set_ylabel('Northing UTM 18N (m)')
+    plt.colorbar(im, ax=axes, label='Standard Deviation (pixel intensity)')
+    plt.tight_layout()
+    plt.savefig(save_path)
+    # plt.show()
+    plt.close('all')
+
+    return time_std_image
+
+
+def breaking_statistics(image_directory, filtered_contour_directory, save_directory, max_gap_seconds=0.3, config=None):
+
+    '''Create a spatial map of the breaking rate of waves over the entire video sequence
+    --> Computing the spatial breaking rate as described in Phillips (1985) and Kleiss and Melville (2011)
+    -"R is equal to the spatial fraction of the image that transitions from nonbreaking to breaking
+    as determined by some brightness threshold over some time (dt)
+    - In simple terms: number of breaking crests observed at each location / record length in seconds
+    - Max gap is used to separate flickering from continuous breaking events. Wave crests are not 1/32 sec apart - they are unlikely to be closer than half a wave period.
+    -   here we use a maximum gap in seconds to define breaking events, for a pixel to go from 0 - 1 and 'break' the 0-1 transition can happen at most max_gap_seconds apart from another
+    -   0-1 transition. a rapid 0-1-0-1 transition is most likely a flickering feature, not a breaking wave.
+    '''
+
+    # load images
+    n_chunks = len(glob.glob(os.path.join(image_directory, '*.dat'))) #number of chunks
+
+    #contour paths
+    contour_paths = sorted(glob.glob(os.path.join(filtered_contour_directory, '*.pkl')), key=numerical_sort) #list of contours paths
+
+    accumulator = None  #accumulator to save the number of times a pixel goes from 0 -> 1 (hit by a breaking wave)
+    frame_shape=None  #shape of the frames
+    extent=None #real world extents of the images
+    last_frame_mask = None  # initialize a mask for the current frame - carried across chunks
+    count = 0  # count for number of frames
+    gap_counter = 0 # counter for the number of frames since the last breaking event
+    max_gap = int(round(max_gap_seconds * config.fps)) # maximum gap in frames to consider a breaking event continuous (seconds * fps)
+
+    for ch_idx in tqdm(range(n_chunks), colour='green', desc='Chunk'):
+
+        chunk, meta = load_chunk(image_directory, ch_idx) #load chunk image data and metadata
+        count += chunk.shape[0] - config.spacing #add frames to the count
+
+        chunk_contours = loadContours(contour_paths[ch_idx]) #load the filtered contours for the current chunk, nonhomogeneous shape: (n_frames, n_contours, n_points, 2)
+
+        if accumulator is None:
+            frame_shape = np.shape(chunk[0, :, :])  # eliminate the frame axis. shape (w, h)
+            accumulator = np.zeros(frame_shape, dtype=np.float64)  # shape (w, h)
+            extent = (meta['x_grid_min'], meta['x_grid_max'], meta['y_grid_min'], meta['y_grid_max'])  # get the real world extents of the images, assuming this should not change over chunks
+
+        for frame_idx in tqdm(range(chunk.shape[0] - config.spacing), colour='blue', desc='Frame', leave=False): #loop through frames - create mask where pixels are hit by breaking waves - append ot the accumulator
+            # get the contours for the current frame - reshape to make them compatible with cv2.drawContours
+            frame_contours = [
+                c.reshape(-1, 1, 2).astype(np.int32)
+                for c in chunk_contours[frame_idx]
+                ]
+
+            contour_mask = np.zeros(frame_shape, dtype=np.uint8)  # initialize a mask for the current frame
+
+            cv2.drawContours(contour_mask, frame_contours, -1, color=255, thickness=-1)  # draw the contours on the mask
+
+            contour_mask = contour_mask / 255.0  #rescale mask to 0-1 range
+
+            if last_frame_mask is None:
+                last_frame_mask = contour_mask #save the first mask
+                gap_counter = np.where(contour_mask == 1, 0, gap_counter + 1) #where pixels are hit by breaking waves, reset the gap counter to 0, otherwise increment it by 1
+
+            else:
+                # Identify pixels that transition from 0 to 1 (i.e., from being hit by a breaking wave)
+                transition_mask = (contour_mask == 1) & (gap_counter > max_gap)#(last_frame_mask == 0)
+                accumulator += transition_mask
+                gap_counter = np.where(contour_mask == 1, 0, gap_counter + 1) #where pixels are hit by breaking waves, reset the gap counter to 0, otherwise increment it by 1
+                last_frame_mask = contour_mask  # update the last frame mask for the next frame
+
+    total_time = (count - 1) / config.fps  # total time in seconds - frames / frames per second
+
+    R = accumulator / total_time  # compute the breaking rate
+
+    Qb = R * 1.44 #FIXME: This is an estimation of wave period from the in situ east AWAC during the 20171791102 video
+    # TODO:eventually get period from copter currents algorithm
+
+    #plot the resultant heatmap
+    save_path = os.path.join(save_directory, config.drone_video_date_string + f'_breaking_rate_map.png')
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 10))
+    r_plot = axes[0].imshow(R, cmap='hot', extent=extent)
+    axes[0].set_title(f'Wave Breaking Rate (R) - {count} frames')
+    axes[0].set_xlabel('Easting UTM 18N (m)')
+    axes[0].set_ylabel('Northing UTM 18N (m)')
+
+    qb_plot = axes[1].imshow(Qb, cmap='hot', extent=extent, vmin=0, vmax=1)
+    axes[1].set_title(f'Fraction of Breaking Waves (Qb) - {count} frames')
+    axes[1].set_xlabel('Easting UTM 18N (m)')
+    # axes[1].set_ylabel('Northing UTM 18N (m)')
+
+    divider1 = make_axes_locatable(axes[0])
+    cax1 = divider1.append_axes("right", size="5%", pad=0.05)
+    divider2 = make_axes_locatable(axes[1])
+    cax2 = divider2.append_axes("right", size="5%", pad=0.05)
+
+    fig.colorbar(r_plot, cax=cax1, label='R (1/s)')
+    fig.colorbar(qb_plot, cax=cax2, label='Qb')
+
+    plt.tight_layout()
+    plt.savefig(save_path)
+    plt.show()
+    plt.close('all')
+
+
+def gap_statistics(image_directory, filtered_contour_directory, save_directory, config, pixel_locations, half_width=2):
+
+    '''Histogram the durations of breaking events (runs of 1) and gaps between them (runs of 0) in the raw,
+    unfiltered contour masks at a few chosen locations, to help choose max_gap
+    --> pixel_locations: dict of name -> (row, col), e.g. {'left': (r, c), 'front': (r, c), 'right': (r, c), 'far': (r, c)}
+    --> half_width: each location uses a (2*half_width+1) square window of pixels to get more events'''
+
+    # load images
+    n_chunks = len(glob.glob(os.path.join(image_directory, '*.dat'))) #number of chunks
+
+    #contour paths
+    contour_paths = sorted(glob.glob(os.path.join(filtered_contour_directory, '*.pkl')), key=numerical_sort) #list of contours paths
+
+    series = {name: [] for name in pixel_locations}  # list of (n_pixels_in_window,) boolean rows per frame, for each location
+    frame_shape = None  #shape of the frames
+
+    for ch_idx in tqdm(range(n_chunks), colour='green', desc='Chunk'):
+
+        chunk, meta = load_chunk(image_directory, ch_idx) #load chunk image data and metadata
+        chunk_contours = loadContours(contour_paths[ch_idx]) #load the filtered contours for the current chunk
+
+        if frame_shape is None:
+            frame_shape = np.shape(chunk[0, :, :])  # eliminate the frame axis
+
+        for frame_idx in tqdm(range(chunk.shape[0] - config.spacing), colour='blue', desc='Frame', leave=False):
+            frame_contours = [
+                c.reshape(-1, 1, 2).astype(np.int32)
+                for c in chunk_contours[frame_idx]
+                ]
+
+            contour_mask = np.zeros(frame_shape, dtype=np.uint8)  # initialize a mask for the current frame
+            cv2.drawContours(contour_mask, frame_contours, -1, color=255, thickness=-1)  # draw the contours on the mask
+            contour_mask = contour_mask / 255.0  #rescale mask to 0-1 range
+
+            for name, (row, col) in pixel_locations.items():
+                window = contour_mask[row - half_width:row + half_width + 1, col - half_width:col + half_width + 1]
+                series[name].append(window.ravel() == 1)  # store the raw mask values in the window for this frame
+
+    def run_lengths(s):
+        '''Return (breaking_run_lengths, gap_run_lengths) in frames for a 1D boolean time series.
+        The first and last runs are dropped, since they are cut off by the start and end of the record'''
+        change = np.flatnonzero(np.diff(s.astype(np.int8))) + 1  # indices where the value switches
+        bounds = np.concatenate(([0], change, [len(s)]))  # run boundaries
+        lengths = np.diff(bounds)  # run lengths in frames
+        values = s[bounds[:-1]]  # value (0 or 1) of each run
+        lengths, values = lengths[1:-1], values[1:-1]  # drop censored first and last runs
+        return lengths[values], lengths[~values]
+
+    event_durations = {}  # breaking event durations in seconds, per location
+    gap_durations = {}  # gaps between events in seconds, per location
+
+    for name in pixel_locations:
+        arr = np.array(series[name])  # shape (n_frames, n_pixels_in_window)
+        ev, gp = [], []
+        for p in range(arr.shape[1]):
+            e, g_ = run_lengths(arr[:, p])
+            ev.append(e)
+            gp.append(g_)
+        event_durations[name] = np.concatenate(ev) / config.fps  # convert frames to seconds
+        gap_durations[name] = np.concatenate(gp) / config.fps
+
+    Tm = 1.44  # mean wave period (s) from the AWAC, plotted for reference
+    max_gap_s = 0.3  # current max gap (s), plotted for reference
+
+    #plot the histograms
+    save_path = os.path.join(save_directory, config.drone_video_date_string + '_gap_statistics.png')
+
+    names = list(pixel_locations.keys())
+    fig, axes = plt.subplots(2, len(names), figsize=(4 * len(names), 7), squeeze=False)
+
+    for j, name in enumerate(names):
+        for i, (data, label) in enumerate([(event_durations[name], 'Breaking event duration (s)'),
+                                           (gap_durations[name], 'Gap between events (s)')]):
+            ax = axes[i, j]
+            if len(data) > 0:
+                bins = (np.arange(0, np.ceil(data.max() * config.fps) + 2) - 0.5) / config.fps  # one bin per frame
+                ax.hist(data, bins=bins, color='k')
+            ax.axvline(Tm, color='r', linestyle='--', label='Tm')
+            ax.axvline(max_gap_s, color='b', linestyle=':', label='max_gap')
+            ax.set_yscale('log')
+            ax.set_xlabel(label)
+            ax.set_ylabel('Count')
+            ax.set_title(f'{name} (n = {len(data)})')
+            if i == 0 and j == 0:
+                ax.legend()
+
+    plt.tight_layout()
+    plt.savefig(save_path)
+    plt.show()
+    plt.close('all')
+
+    return event_durations, gap_durations
 
 
 
+if __name__ == "__main__":
+
+    config = Config()
+
+    rectified_images_dir = config.rectified_images_directory / config.drone_video_date_string
+    filtered_contour_dir = config.filtered_contour_directory / config.drone_video_date_string
+    save_dir = config.figure_directory / 'others'
+
+    time_exposure(rectified_images_dir, save_dir, avg_time=20, config=config)
+
+    # time_standard_deviation_image(rectified_images_dir, save_dir, config)
+    #
+
+    # breaking_statistics(rectified_images_dir, filtered_contour_dir, save_dir, max_gap_seconds=0.3, config=config)
+
+    # pixel_locations = {'left': (2000, 500), 'left_front': (2939, 1072), 'front': (2500, 1127), 'right_front': (2738, 1369), 'right': (2240, 2141)}
+    # event_durations, gap_durations = gap_statistics(rectified_images_dir, filtered_contour_dir, save_dir, config, pixel_locations)
+
+
+    #FIXME: chunks can have gaps in time. This will need to be accounted for at some point - right now we assume there are no gaps in time.
 
 
 
