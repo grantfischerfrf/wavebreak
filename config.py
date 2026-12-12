@@ -25,7 +25,8 @@ class Config():
     # --- PHYSICAL CONSTANTS
     g = 9.81 # gravitational acceleration in m/s**2
     rho = 1025 #density of seawater in kg/m**3
-    b = 7e-5 # breaking parameter - unit conversion from statistical values to energy dissipation rate
+    b = 7e-5 # breaking parameter - unit conversion from statistical values to energy dissipation rate. Here we use the open ocean estimation from Gemmrich et al 2008
+    alpha = 0.80 # ratio of breaking wave speed to the underlying phase speed: cbr / c. Lab/modeling studies have found that this value can be [0.7, 0.9]. Here we use 0.85 from Akawaase et al 2025.
 
     # --- CONTOUR FILTERING PARAMETERS ---
     area_thresh = 10 #minimum area in pixels that a contour must be

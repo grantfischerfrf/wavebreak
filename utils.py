@@ -633,7 +633,7 @@ def time_standard_deviation_image(image_directory, save_directory, config):
     return time_std_image
 
 
-def breaking_statistics(image_directory, filtered_contour_directory, save_directory, max_gap_seconds=0.3, config=None):
+def breaking_statistics(image_directory, filtered_contour_directory, save_directory, min_gap_seconds=0.3, config=None):
 
     '''Create a spatial map of the breaking rate of waves over the entire video sequence
     --> Computing the spatial breaking rate as described in Phillips (1985) and Kleiss and Melville (2011)
@@ -641,7 +641,7 @@ def breaking_statistics(image_directory, filtered_contour_directory, save_direct
     as determined by some brightness threshold over some time (dt)
     - In simple terms: number of breaking crests observed at each location / record length in seconds
     - Max gap is used to separate flickering from continuous breaking events. Wave crests are not 1/32 sec apart - they are unlikely to be closer than half a wave period.
-    -   here we use a maximum gap in seconds to define breaking events, for a pixel to go from 0 - 1 and 'break' the 0-1 transition can happen at most max_gap_seconds apart from another
+    -   here we use a maximum gap in seconds to define breaking events, for a pixel to go from 0 - 1 and 'break' the 0-1 transition must happen at minimum min_gap_seconds apart from another
     -   0-1 transition. a rapid 0-1-0-1 transition is most likely a flickering feature, not a breaking wave.
     '''
 
@@ -657,7 +657,7 @@ def breaking_statistics(image_directory, filtered_contour_directory, save_direct
     last_frame_mask = None  # initialize a mask for the current frame - carried across chunks
     count = 0  # count for number of frames
     gap_counter = 0 # counter for the number of frames since the last breaking event
-    max_gap = int(round(max_gap_seconds * config.fps)) # maximum gap in frames to consider a breaking event continuous (seconds * fps)
+    max_gap = int(round(min_gap_seconds * config.fps)) # maximum gap in frames to consider a breaking event continuous (seconds * fps)
 
     for ch_idx in tqdm(range(n_chunks), colour='green', desc='Chunk'):
 
@@ -838,7 +838,7 @@ if __name__ == "__main__":
     # time_standard_deviation_image(rectified_images_dir, save_dir, config)
     #
 
-    # breaking_statistics(rectified_images_dir, filtered_contour_dir, save_dir, max_gap_seconds=0.3, config=config)
+    # breaking_statistics(rectified_images_dir, filtered_contour_dir, save_dir, min_gap_seconds=0.3, config=config)
 
     # pixel_locations = {'left': (2000, 500), 'left_front': (2939, 1072), 'front': (2500, 1127), 'right_front': (2738, 1369), 'right': (2240, 2141)}
     # event_durations, gap_durations = gap_statistics(rectified_images_dir, filtered_contour_dir, save_dir, config, pixel_locations)

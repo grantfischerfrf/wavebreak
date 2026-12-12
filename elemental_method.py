@@ -10,18 +10,22 @@ from config import Config
 
 import utils
 
-def filter_Speeds(ipc_raw, jpc_raw, CXi_raw, CYi_raw, dl_raw, maxSpeed, slowspeeds=1.0):
+def filter_Speeds(ipc_raw, jpc_raw, CXi_raw, CYi_raw, dl_raw, nCX_raw, nCY_raw, maxSpeed, slowspeeds=1.0):
 
     #slowspeeds is filter in m/s
 
     speeds = np.sqrt(CXi_raw ** 2 + CYi_raw ** 2)
     index_speeds = (speeds >= slowspeeds) & (speeds <= maxSpeed)  #filter out slow velocities based on threshold
     ipc, jpc, CXi, CYi, dl = ipc_raw[index_speeds], jpc_raw[index_speeds], CXi_raw[index_speeds], CYi_raw[index_speeds], dl_raw[index_speeds]
+    nCX, nCY = nCX_raw[index_speeds], nCY_raw[index_speeds] # filter the velocities normal to the contours
 
-    return ipc, jpc, CXi, CYi, dl
+    return ipc, jpc, CXi, CYi, dl, nCX, nCY
 
 
 def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir, save_dir, plot_dir, fps, gsd, spacing=5, plot=False, plot_every=50):
+
+
+    #TODO: application of the correction of long wave velocity from melville and matusov 2002 should be applied here
 
     #loop through each data chunk and compute the velocities of each element in a detected whitecap
     n_chunks = len(sorted(glob.glob(os.path.join(filtered_contours_dir, '*.pkl')), key=utils.numerical_sort)) #number of chunks to process
@@ -49,6 +53,8 @@ def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir,
         all_ipc = [] # x coordinates of the contours
         all_jpc = [] # y coordinates of the contours
         all_dl = []  #infinitessimal length of breaking crests -> Euclidean distance between two points along a contour
+        all_nCX = [] #normal x velocities along the contour
+        all_nCY = [] #normal y velocities along the contour
 
         # load optical flow output -> this is often too large of an array to load into RAM - easier to load incrementally
         vx, vy, shape = utils.load_opticalFlow(optical_flow_dir, chunk_idx=n)  # optical flow x and y component velocites for each rectified frame -> shape (h, w)
@@ -57,8 +63,8 @@ def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir,
         for f in tqdm(range(n_frames), colour='blue', desc='Frame', leave=False): #loop through the contours in a frame
 
             # remove background current (e.g. estuarine front) before converting to physical speeds
-            # vx_detrend = vx - np.median(vx[valid_image]) #TODO: fine for a first pass, may need a spatially varying detrend later if only certain patches are being removed
-            # vy_detrend = vy - np.median(vy[valid_image])  #FIXME: is this necessary with no substantial camera drift? removing this may switch the direction of vectors making it difficult to isloate only the breaking face
+            # vx_detrend = vx - np.median(vx[valid_image]) #TODO: find a better way to remove background current. This is likely spatially varying around the front - median is a harsh choice.
+            # vy_detrend = vy - np.median(vy[valid_image])
             cx, cy = utils.relativeVel_2_metricVel(vx[f, :, :], vy[f, :, :], fps, gsd, spacing) # metric velocities of optical flow -> shape (h, w) of rectified image
 
             # Initialize empty lists to store interpolated values
@@ -67,6 +73,8 @@ def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir,
             ipc_list = []
             jpc_list = []
             dl_list = []
+            nCX_list = []
+            nCY_list = []
 
             # Use linear interpolation for both cx and cy fields
             interp_cx = RegularGridInterpolator((I[:, 0], J[0, :]), cx, method='linear')
@@ -74,14 +82,14 @@ def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir,
 
             frame_contours = filtered_contours[f] #get the particular contours for a certain frame
             for contour in frame_contours:  #loop through individual (N_points, 2) contour arrays
-                x_contour, y_contour = contour[:, 0], contour[:, 1]  #pull the x and y points from the contour
+                x_contour, y_contour = contour[:, 0], contour[:, 1]  #pull the x and y points from the contour in pixel coordinates
 
                 # Stack as (N, 2) array of (y, x) pairs
                 points = np.column_stack((y_contour, x_contour))
 
                 # compute the length dl that each element covers
-                dx = np.diff(np.r_[x_contour, x_contour[0]])
-                dy = np.diff(np.r_[y_contour, y_contour[0]])
+                dx = np.diff(np.r_[x_contour, x_contour[0]]) # compute the difference between consecutive x coordinates, wrapping around to the first point
+                dy = np.diff(np.r_[y_contour, y_contour[0]]) # compute the difference between consecutive y coordinates, wrapping around to the first point
 
                 dl = np.sqrt(dx ** 2 + dy ** 2) * gsd  # length of breaking crest in meters
 
@@ -90,8 +98,19 @@ def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir,
                 ipc_list.append(x_contour)
                 jpc_list.append(y_contour)
                 dl_list.append(dl)
+                #Pull the outward facing direction vectors
+                #if the tangent vector is obtained by the differencing, then rotating it 90 degrees will give you the outward pointing vector
+                nCX_list.append(-1 * dy) # normal x direction vector along the contour, tangent line dy rotated 90 degrees clockwise
+                nCY_list.append(dx) # normal y direction vector along the contour
 
             if not ipc_list: #protect against frames with no wave breaking - no contours in the list
+                all_ipc.append(np.array([]))  # keep list index aligned with frame index
+                all_jpc.append(np.array([]))
+                all_CXi.append(np.array([]))
+                all_CYi.append(np.array([]))
+                all_dl.append(np.array([]))
+                all_nCX.append(np.array([]))
+                all_nCY.append(np.array([]))
                 continue
 
             ipc_plot = np.concatenate(ipc_list)
@@ -99,6 +118,8 @@ def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir,
             CXi_plot = np.concatenate(CXi_list)
             CYi_plot = np.concatenate(CYi_list)
             dl_plot = np.concatenate(dl_list)
+            nCX_plot = np.concatenate(nCX_list)
+            nCY_plot = np.concatenate(nCY_list)
 
 
             if plot and f % plot_every == 0:
@@ -120,7 +141,7 @@ def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir,
                 ax2.set_aspect('equal')
 
                 plt.tight_layout()
-                plt.savefig(os.path.join(plot_dir, f'{n}_cx_and_cy_{f}.png'))
+                plt.savefig(os.path.join(plot_dir, f'chunk_{n}_cx_and_cy_frame_{f}.png'))
                 # plt.show()
                 plt.close('all')
 
@@ -130,13 +151,15 @@ def whitecap_flow(filtered_contours_dir, optical_flow_dir, rectified_images_dir,
             all_CXi.append(CXi_plot)
             all_CYi.append(CYi_plot)
             all_dl.append(dl_plot)
+            all_nCX.append(nCX_plot)
+            all_nCY.append(nCY_plot)
 
         # Save — use pickle since frames have different numbers of points
         save_path = os.path.join(save_dir, f'whitecap_flow_{n:04d}.pkl')
         with open(save_path, 'wb') as f:
-            pickle.dump({'ipc': all_ipc, 'jpc': all_jpc, 'CXi': all_CXi, 'CYi': all_CYi, 'dl': all_dl}, f)
+            pickle.dump({'ipc': all_ipc, 'jpc': all_jpc, 'CXi': all_CXi, 'CYi': all_CYi, 'dl': all_dl, 'nCX': all_nCX, 'nCY': all_nCY}, f)
 
-def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gsd, phase_speed, speed_bins=0.2, plot=False, plot_every=100):
+def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gsd, phase_speed, speed_bins=0.2, plot=False, plot_every=100, config=None):
 
     n_chunks = sorted(glob.glob(os.path.join(whitecap_chunk_dir, '*.pkl')), key=utils.numerical_sort)
 
@@ -159,7 +182,6 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
     Lambda = np.zeros(len(c_bins) - 1)  # set up empty array for the lambda distribution for each chunk
     for n in tqdm(range(len(n_chunks)), colour='yellow'):
         tqdm.write(f'Processing Chunk {n:04d}')
-        # n = 1
 
         #pull the whitecap flow data for the matching chunk
         flow_variables = np.load(os.path.join(whitecap_chunk_dir, f'whitecap_flow_{n:04d}.pkl'), allow_pickle=True)
@@ -168,6 +190,8 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
         ipc_list = flow_variables['ipc']  # X coordinates for each contour per frame per contour
         jpc_list = flow_variables['jpc']  # Y coordinates for each contour per frame per contour
         dl_list = flow_variables['dl']  # length of breaking crests
+        nCX_list = flow_variables['nCX']  # X component of normal vectors per frame per contour
+        nCY_list = flow_variables['nCY']  # Y component of normal vectors per frame per contour
 
         #pull the rectified imagery for the matching chunk
         images, meta = utils.load_chunk(rectified_images_dir, n)
@@ -184,40 +208,43 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
             width = np.sqrt((extent[1] - extent[0]) ** 2)  # width of the image in meters
             height = np.sqrt((extent[3] - extent[2]) ** 2)  # height of the image in meters
 
-        A_tot_chunk = valid_pixels * (gsd ** 2) * n_frames  # Atot is the cumulative area over all frames - correct when rectifying to a uniform spatial grid. Local jacobian is needed for nonuniform.
+        A_tot_chunk = valid_pixels * (gsd ** 2) * n_frames # Atot is the cumulative area over all frames - correct when rectifying to a uniform spatial grid. Local jacobian is needed for nonuniform.
         total_area += A_tot_chunk #append the area from the chunk to the total area over all chunks
         num_frames += n_frames  # append the number of frames from the chunk to the total number of frames over all chunks
 
         amp = 5  # amplitude factor for quiver plot
         for f in range(len(CXi_list)):  # loop through frames - not using n_frames variable because not all frames have valid contours left on them
-            # f = 400
 
-            ipc_raw, jpc_raw, CXi_raw, CYi_raw, dl_raw = ipc_list[f], jpc_list[f], CXi_list[f], CYi_list[f], dl_list[f]  # Unpack contour coordinate locations and velocity values for a frame "n"
+            ipc_raw, jpc_raw, CXi_raw, CYi_raw, dl_raw = ipc_list[f], jpc_list[f], CXi_list[f], CYi_list[f], dl_list[f]  # Unpack contour coordinate locations and velocity values for a frame "f"
+            nCX_raw, nCY_raw = nCX_list[f], nCY_list[f]  # Unpack normal vector components for a frame "f"
+
+            if len(ipc_raw) == 0:  # no breaking in this frame, nothing to add to Lambda
+                continue
 
             # filter out slow velocities
-            ipc, jpc, CXi, CYi, dl = filter_Speeds(ipc_raw, jpc_raw, CXi_raw, CYi_raw, dl_raw, maxSpeed=1.5*phase_speed, slowspeeds=0.0)  #TODO: find a good cutoff for this (maybe in literature) - 0.6 is ok for now
+            ipc, jpc, CXi, CYi, dl, nCX, nCY = filter_Speeds(ipc_raw, jpc_raw, CXi_raw, CYi_raw, dl_raw, nCX_raw, nCY_raw, maxSpeed=1.5*phase_speed, slowspeeds=0.0)  #TODO: find a good cutoff for this (maybe in literature) - 0.6 is ok for now
 
-            dXipc = list()  # create empty lists for data
-            dYjpc = list()
-
-            # Check if jpc has elements
-            if len(jpc) > 0:
-                # Difference the y contour points
-                dYjpc = jpc[1:len(jpc)] - jpc[0:len(jpc) - 1]
-                tmpy = jpc[0] - jpc[len(jpc) - 1]  # close loop by differencing the first and last point
-                dYjpc = np.append(dYjpc, tmpy)  # appending looped values during differentiation
-
-            # Check if ipc has elements
-            if len(ipc) > 0:
-                # Difference the x contour points
-                dXipc = ipc[1:len(ipc)] - ipc[0:len(ipc) - 1]
-                tmpx = ipc[0] - ipc[len(ipc) - 1]  # close loop by differencing the first and last point
-                dXipc = np.append(dXipc, tmpx)
-
-            # print('Finding the outward vectors')
-            # normal outward vector to the contours
-            nCX = -1 * (dYjpc)  # if the tangent vector is obtained by the differencing, then rotating it 90 degrees will give you the outward pointing vector
-            nCY = dXipc  # this is the 2D perpendicular projection to normal
+            # dXipc = list()  # create empty lists for data
+            # dYjpc = list()
+            #
+            # # Check if jpc has elements
+            # if len(jpc) > 0:
+            #     # Difference the y contour points
+            #     dYjpc = jpc[1:len(jpc)] - jpc[0:len(jpc) - 1]
+            #     tmpy = jpc[0] - jpc[len(jpc) - 1]  # close loop by differencing the first and last point
+            #     dYjpc = np.append(dYjpc, tmpy)  # appending looped values during differentiation
+            #
+            # # Check if ipc has elements
+            # if len(ipc) > 0:
+            #     # Difference the x contour points
+            #     dXipc = ipc[1:len(ipc)] - ipc[0:len(ipc) - 1]
+            #     tmpx = ipc[0] - ipc[len(ipc) - 1]  # close loop by differencing the first and last point
+            #     dXipc = np.append(dXipc, tmpx)
+            #
+            # # print('Finding the outward vectors')
+            # # normal outward vector to the contours
+            # nCX = -1 * (dYjpc)  # if the tangent vector is obtained by the differencing, then rotating it 90 degrees will give you the outward pointing vector
+            # nCY = dXipc  # this is the 2D perpendicular projection to normal
 
             # take the dot product of the flow velocity vector (CX or CY) against the normal vector (nCX, nCY). If they are in the same direction: +, if opposite direction: -
             nxp = nCX * CXi + nCY * CYi  # project our velocities (as evaluated on the contours) onto the normal vectors
@@ -226,7 +253,7 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
             outward = nxp > 0
             CXo = CXi[outward] # x component of the outward velocity vectors
             CYo = CYi[outward] # y component of the outward velocity vectors
-            co = np.sqrt(CXo ** 2 + CYo ** 2) # compute the magnitude of the outward velocity vectors - USE IF FULL 2D TRANSLATIONAL VELOCITY IS DESIRED
+            # co_br = np.sqrt(CXo ** 2 + CYo ** 2) # compute the magnitude of the outward velocity vectors - USE IF FULL 2D TRANSLATIONAL VELOCITY IS DESIRED
 
             #compute the unit normal vector
             nC = np.hypot(nCX, nCY) # compute the magnitude of the normal vector
@@ -234,8 +261,11 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
             nCY_unit = nCY / nC # compute the unit normal vector in the y direction
 
             #compute the dot product of the outward velocity vectors with the unit normal vector
-            # co = CXo * nCX_unit[outward] + CYo * nCY_unit[outward] # compute the dot product of the outward velocity vectors with the unit normal vector
+            co_br = CXo * nCX_unit[outward] + CYo * nCY_unit[outward] # compute the dot product of the outward velocity vectors with the unit normal vector
             #Kleiss and Melville 2011, argues that elemental method with velocities orthogonal to the breaking crest creates the most accurate determination of Lambda(c)
+
+            #Convert breaking speed to phase speed. The breaking speed of a wave is slower than the underlying phase speed
+            co = co_br / config.alpha
 
             #use Welford's algorithm to compute speed statistics without storing the dataset
             if len(co) > 0:
@@ -331,6 +361,11 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
     fifth_moment = c ** 5 * Lambda * dc
     epsilon = b * rho * (1 / g) * np.sum(fifth_moment)
 
+    #compute energy dissipation per unit crest length
+    zeroth_moment = np.sum(Lambda * dc)
+    epsilon_L = epsilon / zeroth_moment # divide
+    #TODO: nondimensionalizing the speed/forcing can make this number comparable across literature with different forcing conditions
+
     # c**-6 reference line
     c_ref = 2.0 #change where the line is anchored horizontally
     Lambda_ref = 1e-3 #Lambda[idx]
@@ -385,7 +420,8 @@ def compute_Lambda(whitecap_chunk_dir, rectified_images_dir, lambda_save_dir, gs
     print(f'Upper Quartile speed: {upper_quartile:.4f} m/s')
     print(f'Std Of Elemental Speeds : {std_speed:.4f} m/s')
     print('.' * 50)
-    print(f'Estimated Energy dissipation rate: {epsilon:.4e} W/m²')
+    print(f'Estimated Energy Dissipation Rate: {epsilon:.4e} W/m²')
+    print(f'Estimated Energy Dissipation Rate per Unit Crest Length: {epsilon_L:.4e} W/m')
     print('-' * 50)
 
     return Lambda
@@ -415,21 +451,19 @@ if __name__ == "__main__":
     '''LAMBDA DISTRIBUTION'''
     lambda_save_dir = config.figure_directory / f'quiver/{config.drone_video_date_string}'
     os.makedirs(lambda_save_dir, exist_ok=True)
-    compute_Lambda(whitecap_save_dir, rectified_images_dir, lambda_save_dir, config.gsd, phase_speed, speed_bins=config.speed_bin_width, plot=False, plot_every=1)
+    compute_Lambda(whitecap_save_dir, rectified_images_dir, lambda_save_dir, config.gsd, phase_speed, speed_bins=config.speed_bin_width, plot=False, plot_every=1, config=config)
     #its ok to not get every single contour in the calculation - if we say that any contour under 10 pixels is too small, that is ok - just need to be consistent and clear about our assumptions
 
 
 #TODO: rewrite and add comments to the image processing.py and all other important scripts.
 
-#TODO: compute a energy dissipation rate per unit crest length for thoroughness
-
-#TODO: create a timex image of the entire video. Compute a breaking rate map based on leclair 2026. Also compute an energy dissipation heat map
-
 #TODO: akawaase 2025 excludes contours with less than 6 points, we are currently doing 5 and a minimum area of 10 pixels
+
+#TODO: slow speed cutoff will heavily effect the e_L, discuss this at the lab meeting
 
 #TODO: address the sensitivity of the result to the definition of breaking speed. And the descrepancy between kleiss and melville 2011, and akawaase 2025.
 
-
-
+#TODO: many papers argue that for a wave to be actively breaking the contour area must be increasing, this is not necessarily true, especially if our waves are not leaving large amounts of
+# residual foam, contrary to peach et al, kleiss and melville 2011, etc...
 
 

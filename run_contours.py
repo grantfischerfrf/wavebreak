@@ -109,9 +109,9 @@ if __name__ == "__main__":
 
     '''FILTERED CONTOURS'''
     unfiltered_contours_dir = config.unfiltered_contour_directory / f'{config.drone_video_date_string}'
-    filtered_contours_save_dir = config.filtered_contour_directory / f'{config.drone_video_date_string}'
+    filtered_contours_save_dir = config.filtered_contour_directory / f'filtered_contours_new/{config.drone_video_date_string}'
     optical_flow_dir = config.optical_flow_directory / f'{config.drone_video_date_string}'
-    filt_plot_dir = config.figure_directory / f'filtered_contours/{config.drone_video_date_string}'  # directory to save plots of filtered contours
+    filt_plot_dir = config.figure_directory / f'filtered_contours_new/{config.drone_video_date_string}'  # directory to save plots of filtered contours
     rectified_data_dir = config.rectified_images_directory / f'{config.drone_video_date_string}'
 
     os.makedirs(filtered_contours_save_dir, exist_ok=True)

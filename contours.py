@@ -12,6 +12,175 @@ from config import Config
 
 import utils
 
+from scipy.optimize import linear_sum_assignment
+from scipy.ndimage import uniform_filter1d
+
+CHI2_GATE = 9.21  # 99% chi-square threshold, 2 degrees of freedom
+BIG = 1e6  # cost for pairs that fail a gate (Hungarian can never pick these)
+Q_ACC = 0.05 # process noise: how much a wave's velocity can change per frame (px/frame^2)
+R_POS = 2.0 # centroid jitter (px)
+R_VEL = 0.5   # noise on the flow velocity (px/frame)
+
+
+def polygon_iou(a, b):
+    """IoU of two polygons given as (N, 2) float arrays, rasterized in a shared bounding box."""
+    pts = np.vstack([a, b])   #given two polygons of shape (N, 2) stack them vertically (row wise)
+    x0, y0 = np.floor(pts.min(0)).astype(int) # return the minimum x, y point in the array
+    x1, y1 = np.ceil(pts.max(0)).astype(int) + 1  #return the maximum x, y point in the array + 1
+    ma = np.zeros((y1 - y0, x1 - x0), np.uint8) #create a bounding box the encloses the maximum pixel boundary that encloses both polygons
+    mb = np.zeros_like(ma) #second mask that is a copy of mask a
+    cv2.fillPoly(ma, [np.round(a - [x0, y0]).astype(np.int32)], 1) #draw a filled polygon - shift the polygon to the minimum point - fits the new mask
+    cv2.fillPoly(mb, [np.round(b - [x0, y0]).astype(np.int32)], 1)  #rounding each point such that it fits the new mask grid - then fill the area of the polygon with 1's
+    union = np.logical_or(ma, mb).sum()  #count the number of pixels covered by at least one of the two shapes
+    return np.logical_and(ma, mb).sum() / union if union else 0.0  #count the number of pixels covered by both shapes - divide by union. Intersection over union
+
+
+class ContourTrack:
+
+    '''
+    Contains the rolling record for contour tracks also contains the kalman filter used to match contours between frames
+    '''
+
+# CHANGED: one Track = one contour followed over time (no ellipse, no crest length, no speed history)
+    def __init__(self, tid, frame, cont_idx, center, area, contour, flow_vel):
+        kf = cv2.KalmanFilter(4, 2, 0, cv2.CV_64F)  # CHANGED: 4 state variables, 2 measured variables (cx, cy only), 0 control inputs
+        kf.transitionMatrix = np.array([[1, 0, 1, 0],   #define the transition matrix (F): cx' = cx + vx, cy' = cy + vy, vx' = vx, vy' = vy
+                                        [0, 1, 0, 1],           #constant velocity assumption - time step is one frame
+                                        [0, 0, 1, 0],
+                                        [0, 0, 0, 1]], float)
+        kf.measurementMatrix = np.eye(2, 4)  # CHANGED: H picks out [cx, cy] from the state, flow velocity is no longer a measurement
+        G = np.array([[.5, 0], [0, .5], [1, 0], [0, 1]])  # white-noise acceleration model
+        kf.processNoiseCov = (G @ G.T) * Q_ACC ** 2  #Process noise Q: constant velocity model is imperfect bc waves accelerate, modeled as random acceleration
+        kf.measurementNoiseCov = np.eye(2) * R_POS ** 2  # NEW: fixed here because the measurement size never changes anymore
+
+        #Initial state and covariance - flow gives the starting velocity
+        kf.statePost = np.array([[center[0]], [center[1]], [flow_vel[0]], [flow_vel[1]]], float)  #initial state vector [x, y, vx, vy]
+        kf.errorCovPost = np.diag([R_POS ** 2, R_POS ** 2, R_VEL ** 2, R_VEL ** 2])  #covariance error matrix, position and velocity variances
+
+        self.kf = kf
+        self.id = tid  #  id is handed in by track_contours
+        self.area = area  #  last matched contour area cv2.contourArea
+        self.contour = contour  # last matched contour (N, 2)
+        self.contour_center = np.asarray(center, float)  # detected centroid that contour belongs to
+        self.misses = 0  # number of consecutive unmatched frames
+        # history used for the growth test. Parallel lists, one entry per matched frame
+        self.frames = [frame]      # frame index of each match
+        self.cont_idxs = [cont_idx]  # index of the contour inside that frame's candidate list, used to retrieve it later
+        self.areas = [area]        # contour area at each match
+
+    @property  #allows t.x instead of t.x()
+    def x(self):
+        return self.kf.statePost.ravel()  # returns the post state vector [cx, cy, vx, vy]
+
+    def predict(self):
+        self.kf.predict()  #predict the location of the track using the kalman filter
+
+    def gate_cov(self, floor_px=3.0):  # floor_px is a default argument instead of a WaveTracker attribute
+        """Builds the Position innovation covariance (2x2) with a minimum gate size so it never gets too tight."""
+        return self.kf.errorCovPre[:2, :2] + np.eye(2) * (R_POS ** 2 + floor_px ** 2)
+
+    def predicted_contour(self):
+        """Last matched contour shifted to where the filter now thinks the wave is."""
+        return self.contour + (self.x[:2] - self.contour_center)
+
+    def update(self, frame, cont_idx, center, contour, area):
+        # position only correction using kalman filter
+        self.kf.correct(np.array([[center[0]], [center[1]]], float))
+        self.contour, self.contour_center, self.area = contour, np.asarray(center, float), area
+        self.frames.append(frame)
+        self.cont_idxs.append(cont_idx)
+        self.areas.append(area)
+        self.misses = 0  #allows for a coasting track to return
+
+def contour_centroid(c):
+    #determines the centroid of a contour using cv2.moments
+    m = cv2.moments(c)
+    if m['m00'] == 0:  # degenerate contour, fall back to the mean of the points
+        return c.reshape(-1, 2).mean(0).astype(float)
+    return np.array([m['m10'] / m['m00'], m['m01'] / m['m00']])
+
+
+def track_contours(candidates, max_misses=2, max_area_change=0.5, w_area=0.5, w_iou=1.0):
+
+    '''Runs over a chunk of contours and returns every track that is still alive holding its area history
+    max_misses = how many frames a track can go unmatched before it is killed
+    max_area_change = allowed fractional area change per frame (0.5 -> ratio in [1/1.5, 1.5])
+    '''
+
+    hi, lo = 1 + max_area_change, 1 / (1 + max_area_change)  #define the allowed area bounds
+    tracks, finished, next_id = [], [], 0
+
+    for f, frame in enumerate(candidates): # enumerate over the frames in this chunk of candidates
+        detections = [] # list of (frame, contour_idx, center, area, contour) for each candidate contour
+
+        for k, (c, vel) in enumerate(frame): # enumerate over the contours in this frame
+            detections.append((k, contour_centroid(c), cv2.contourArea(c), c.reshape(-1, 2).astype(np.float32), vel))  # store the contour index, centroid, area, contour itself, and velocity
+
+        # 1. Predict future location - empty on the first frame bc tracks have not been made yet
+        for t in tracks:
+            t.predict()
+
+        # 2. Cost Matrix: Mahalanobis (gated) + soft area + soft IoU against the shifted last contour
+        match = {}  # track index -> detection index
+        if tracks and detections:
+            cost = np.full((len(tracks), len(detections)), BIG)  #default cost is huge
+            for i, t in enumerate(tracks):
+                S_inv = np.linalg.inv(t.gate_cov())  #inverse 2x2 position covariance used for Mahalanobis distance
+                pred_cont = t.predicted_contour()  #last contour shifted to the predicted location - used for IoU
+                for j, (k, c, area, pts, vel) in enumerate(detections):
+                    r = c - t.x[:2]  #residual vector between the centroid and the predicted position in pixels
+                    m2 = r @ S_inv @ r  #mahalanobis distance squared
+                    ratio = area / t.area  #area ratio between the new contour and the last matched contour
+                    if m2 > CHI2_GATE or ratio > hi or ratio < lo:  #fails distance or area gate, cell stays at BIG
+                        continue
+                    u = polygon_iou(pred_cont, pts) # compute the IoU between the predicted contour and the new contour
+                    cost[i, j] = m2 / CHI2_GATE + w_area * abs(np.log(ratio)) + w_iou * (1 - u) # cost is a weighted sum of the normalized Mahalanobis distance, area change, and IoU
+            rows, cols = linear_sum_assignment(cost)  #hungarian algorithm minimizes total cost to assign tracks to detections
+            match = {i: j for i, j in zip(rows, cols) if cost[i, j] < BIG} # only keep matches that are below the BIG threshold, meaning they passed the gating criteria
+
+        # 3. update matched tracks, birth unmatched detections, coast/kill unmatched tracks
+        n_old = len(tracks)  #number of tracks before this frames births
+        matched_dets = set(match.values())
+        for i, j in match.items():
+            k, c, area, pts, vel = detections[j]
+            tracks[i].update(f, k, c, pts, area)
+        for j, (k, c, area, pts, vel) in enumerate(detections):
+            if j in matched_dets:
+                continue
+            tracks.append(ContourTrack(next_id, f, k, c, area, pts, vel))  #birth: flow velocity seeds the filter
+            next_id += 1
+        for i in range(n_old):
+            if i not in match:
+                tracks[i].misses += 1
+
+        finished += [t for t in tracks if t.misses > max_misses]  # no speed samples, just keep the track and its history
+        tracks = [t for t in tracks if t.misses <= max_misses]
+
+    return finished + tracks  #flush tracks still alive at the end of the chunk
+
+
+def growth_frames(t, smooth_win=3, n_flat=3, tol=0.01, min_growth_frames=2, min_growth_ratio=1.1):
+    """
+    :returns [(frame, contour_idx), ...] for the track's growth phase, or [] if it never grows.
+    The track is never cut while it is alive, so a decaying patch cannot be reborn as a new growing track.
+    smooth_win:         moving average window on the area series
+    n_flat:             consecutive non-growing steps that end the growth phase (latched, never resumes)
+    tol:                relative area change at or below this counts as non-growing
+    min_growth_frames:  growth phase needs at least this many frames
+    min_growth_ratio:   peak area / first area must exceed this for the track to count as a breaker
+    """
+    a = uniform_filter1d(np.asarray(t.areas, float), smooth_win, mode='nearest')  #smoothed area series
+    rel = np.diff(a) / a[:-1]  #relative area change between consecutive matched frames
+    peak, run = len(a) - 1, 0
+    for s, r in enumerate(rel):
+        run = run + 1 if r <= tol else 0  #count consecutive non-growing steps
+        if run == n_flat:
+            peak = s - n_flat + 1  #the sample just before the flat run is the peak
+            break
+    if peak < min_growth_frames or a[peak] / a[0] < min_growth_ratio:
+        return []
+    return list(zip(t.frames[:peak + 1], t.cont_idxs[:peak + 1]))  #birth through peak, retroactively
+
 
 def threshold_image(image, mask, VARIANCE_THRESH=200, GRADIENT_THRESH=0.5):
 
@@ -505,6 +674,7 @@ def filter_contours(data_dir, optical_flow_dir, save_dir, spacing=5, persistence
         with open(out_path, 'wb') as f:
             pickle.dump(chunk_filtered_contours, f)
 
+
 def filter_contours_parallel(chunk_index, unfiltered_contours_dir, optical_flow_dir, save_dir, area_thresh=None, speed_thresh=None,
                              variance_thresh=None, plot=False, plot_interval=100, rectified_data_dir=None, plot_dir=None, config=None):
 
@@ -512,17 +682,15 @@ def filter_contours_parallel(chunk_index, unfiltered_contours_dir, optical_flow_
 
     contour_list = utils.loadContours(chunk_paths[chunk_index]) #load the unfiltered contours for the current chunk - (N_frames, N_contours, N_points in contour, 1, 2)
 
-    # get optical flow output here match the chunk, optical flow files should be of shape (n_frames, h, w)
-    vx_path = os.path.join(optical_flow_dir, f'vx_{chunk_index:04d}.dat')  # path to optical flow x velocities
-    vy_path = os.path.join(optical_flow_dir, f'vy_{chunk_index:04d}.dat')  # path to y velocities     #TODO: replace this stuff with the utils.load_optical_flow function
-    shape = tuple(np.load(os.path.join(optical_flow_dir, f'flow_shape_{chunk_index:04d}.npy')))
+    vx, vy, shape = utils.load_opticalFlow(optical_flow_dir, chunk_index) #load optical flow data
     n_frames, h, w = shape  # shape of the memmaps - n_frames should no longer have that buffer because it was passed through optical flow #
-    # - the last 5 frames in the contours_list variable are not needed
 
-    vx = np.memmap(vx_path, dtype='float32', mode='r', shape=shape)  # pull the optical flow quantities for the selected frame - x vals
-    vy = np.memmap(vy_path, dtype='float32', mode='r', shape=shape) # y vals
+    # load rectified chunk
+    chunk, meta = utils.load_chunk(rectified_data_dir, chunk_index)
+    extent = (meta['x_grid_min'], meta['x_grid_max'], meta['y_grid_min'], meta['y_grid_max'])  # extents of the image in world coordinates
 
-    chunk_filtered_contours = []
+    ''' --- 1. Generate candidate contours for tracking between frames with simple area and speed filters --- '''
+    candidates = [] #list of contours and flow velocites (px/frame) that pass the filters below
     for frame_idx in tqdm(range(n_frames), position=chunk_index, desc=f'Chunk:{chunk_index} Frames', colour='yellow', leave=True):  #loop through each frame in the list
 
         #loop through each frame and filter the contours
@@ -530,9 +698,9 @@ def filter_contours_parallel(chunk_index, unfiltered_contours_dir, optical_flow_
         magnitude = np.hypot(cx, cy) #magnitude of the flow field in m/s
         direction = np.arctan2(cy, cx) #direction of the flow field in radians
 
-        frame_filtered_contours = [] #empty list to accumulate the filtered contours
         count = 0 #count for number of rejected contours
         total_contours = len(contour_list[frame_idx])
+        frame_candidates = []  # list to accumulate candidates for this frame
         for contour in contour_list[frame_idx]:   #loop through each contour in the frame #TODO: see if this can be vectorized to speed this up.
 
             if contour is None or len(contour) < 5: #if the contour doesn't exist of has less than 5 points
@@ -571,15 +739,28 @@ def filter_contours_parallel(chunk_index, unfiltered_contours_dir, optical_flow_
             #     count += 1
             #     continue
 
-            # smooth the contour using a hanning filter
-            smoothed_contour = smooth_contour(contour)
-            frame_filtered_contours.append(smoothed_contour) #shape (N_points, 2)
+            #median flow velocity of the contour in px/frame, used only to seed the kalman filter when a track is born
+            flow_vel = np.array([np.median(vx[frame_idx, y:y + bh, x:x + bw][sel]),
+                                 np.median(vy[frame_idx, y:y + bh, x:x + bw][sel])]) / config.spacing
+
+            frame_candidates.append((contour, flow_vel)) #append the contour and flow velocity to the list of frame candidates
+            # print(f'Rejected {count} out of {total_contours} contours') #debug
+        candidates.append(frame_candidates) #append all candidates from this frame
+
+    ''' --- 2. Track the Contours between frames to identify actively breaking waves ---'''
+    tracks = track_contours(candidates)  #track contours across the chunk - only keep the 'growth phase' of each contour
+    keep = [set() for _ in range(n_frames)]  # keep[f] = indices of candidates in frame f that pass the growth filter
+    for t in tracks:
+        for f, k in growth_frames(t):
+            keep[f].add(k)
+#TODO; play with these filters
+    chunk_filtered_contours = []
+    for frame_idx in tqdm(range(n_frames), colour='green', desc=f'Chunk:{chunk_index} Smoothing and Plotting', leave=True):
+        # smooth the contour using a hanning filter
+        frame_filtered_contours = [smooth_contour(c) for k, (c, _) in enumerate(candidates[frame_idx]) if k in keep[frame_idx]]  # shape (N_points, 2)
 
         if plot and frame_idx % plot_interval == 0:
             #plot the filtered contours for each frame as a sanity check
-            #load rectified chunk
-            chunk, meta = utils.load_chunk(rectified_data_dir, chunk_index)
-            extent = (meta['x_grid_min'], meta['x_grid_max'], meta['y_grid_min'], meta['y_grid_max']) #extents of the image in world coordinates
             image = chunk[frame_idx]  #get the frame from the chunk
 
             fig, axes = plt.subplots(1, 1, figsize=(10, 10))
@@ -600,7 +781,6 @@ def filter_contours_parallel(chunk_index, unfiltered_contours_dir, optical_flow_
             plt.close('all')
 
         chunk_filtered_contours.append(frame_filtered_contours)
-        # print(f'Rejected {count} out of {total_contours} contours') #debug
 
     # save all contours for this chunk in one pickle
     out_path = os.path.join(save_dir, f'Filtered_contours_chunk_{chunk_index:04d}.pkl')
@@ -640,5 +820,5 @@ if __name__ == "__main__":
 
 
 
-
+#TODO: maybe add a filter such that whitecaps between frames must have increasing area
 
